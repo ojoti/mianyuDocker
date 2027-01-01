@@ -59,3 +59,7 @@ sudo bash install.sh --smoke-test
 
 运行边界：单控制面、单项目、多个受信任 Docker 节点，不是强隔离的多租户沙箱。禁止对接方传任意镜像或挂载宿主机目录，公网端口、命令执行和通知默认关闭。未启用磁盘硬配额时使用只读根文件系统和受限 tmpfs；命名卷不计入临时磁盘额度。月流量按采样累计，超额后异步停机；合同带宽字段不执行网络整形。Web 终端为限时单次命令，不提供交互式 PTY。
 
+## 开源许可证
+
+mianyuDocker（包括已发布的 v1.4）采用 [Apache License 2.0](LICENSE)（`Apache-2.0`）开源。
+第三方组件保留各自的许可证，控制台图标的授权声明见 [Lucide 许可证](internal/api/web/lucide.txt)。
