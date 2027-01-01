@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+.idea
+.vscode
+bin
+coverage
+dist
+tmp
+*.log
+*.out
+Dockerfile*
+docker-compose*.yml
+docker-compose*.yaml
+DEPLOYMENT.md

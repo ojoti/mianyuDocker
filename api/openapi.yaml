@@ -1,0 +1,1069 @@
+openapi: 3.1.0
+info:
+  title: mianyuDocker 环境 API
+  version: 1.4.0
+  description: 服务端通过表单换取令牌。环境变更与下单返回 202，请轮询 operationId 判断最终结果；续费和签发单点登录链接同步返回。
+servers:
+  - url: http://127.0.0.1:8080
+security:
+  - oauth: ['environment:read']
+paths:
+  /healthz:
+    get:
+      operationId: health
+      summary: 检查数据库连接
+      security: []
+      responses:
+        '200': {$ref: '#/components/responses/Health'}
+        '503': {$ref: '#/components/responses/Error'}
+  /readyz:
+    get:
+      operationId: readiness
+      summary: 检查项目、模板和节点心跳
+      security: []
+      responses:
+        '200': {$ref: '#/components/responses/Health'}
+        '503': {$ref: '#/components/responses/Error'}
+  /openapi.yaml:
+    get:
+      operationId: openAPI
+      summary: 下载本契约
+      security: []
+      responses:
+        '200':
+          description: OpenAPI 3.1
+          content:
+            application/yaml:
+              schema: {type: string}
+  /oauth2/token:
+    post:
+      operationId: issueToken
+      summary: 获取一小时有效的访问令牌
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type, client_id, client_secret]
+              properties:
+                grant_type: {type: string, const: client_credentials}
+                client_id: {type: string}
+                client_secret: {type: string, format: password, writeOnly: true}
+                scope: {type: string, description: 以空格分隔，不可超出客户端获授权限；省略时授予该客户端已获授权的 scope}
+      responses:
+        '200':
+          description: 使用 Authorization Bearer 传递 access_token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type, expires_in, scope]
+                properties:
+                  access_token: {type: string}
+                  token_type: {type: string, const: Bearer}
+                  expires_in: {type: integer, const: 3600}
+                  scope: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/overview:
+    get:
+      operationId: getOverview
+      summary: 当前项目预占、节点心跳与可用能力
+      responses:
+        '200':
+          description: 预占不是实时利用率，节点未注册时只返回节点 ID 和状态
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Overview'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{projectId}/operations:
+    get:
+      operationId: listOperations
+      summary: 按项目查看异步操作历史，包括已删除环境
+      parameters:
+        - {$ref: '#/components/parameters/Project'}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+        - {name: environmentId, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/OperationStatus'}}
+      responses:
+        '200':
+          description: 按提交时间、操作 ID 降序；保持筛选条件并透传 nextCursor
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Operation'}}
+                  nextCursor: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{projectId}/quota:
+    parameters:
+      - {$ref: '#/components/parameters/Project'}
+    get:
+      operationId: getQuota
+      summary: 查询项目配额与预占
+      responses:
+        '200':
+          description: 已停止的环境继续占用配额
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [quota, reserved]
+                properties:
+                  quota: {$ref: '#/components/schemas/Quota'}
+                  reserved: {$ref: '#/components/schemas/Quota'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{projectId}/environment-templates:
+    parameters:
+      - {$ref: '#/components/parameters/Project'}
+    get:
+      operationId: listTemplates
+      summary: 可用模板的最新启用版本
+      responses:
+        '200':
+          description: 模板及约束
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Template'}}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{projectId}/products:
+    get:
+      operationId: listProducts
+      summary: 查询项目中已上架且符合当前模板策略的套餐
+      parameters:
+        - {$ref: '#/components/parameters/Project'}
+      responses:
+        '200':
+          description: 当前可购买的套餐
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      allOf:
+                        - {$ref: '#/components/schemas/Product'}
+                        - type: object
+                          required: [available]
+                          properties:
+                            available: {type: boolean, const: true}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{projectId}/orders:
+    parameters:
+      - {$ref: '#/components/parameters/Project'}
+    get:
+      operationId: listOrders
+      summary: 查询项目订单（含历史订单）
+      security:
+        - oauth: ['commerce:write']
+      parameters:
+        - {name: userId, in: query, schema: {$ref: '#/components/schemas/CommerceID'}}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 按订单号升序返回
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Order'}}
+                  nextCursor: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: createOrder
+      summary: 按客户及套餐开通环境
+      description: 客户及套餐须事先创建并启用。显式传入的资源值必须与套餐一致。业务订单号在项目内唯一，提交成功并不表示容器已运行。
+      security:
+        - oauth: ['commerce:write']
+      parameters:
+        - {$ref: '#/components/parameters/Key'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CreateOrder'}
+            example: {orderId: invoice-1, userId: alex, productId: small, cpu: 0.5, memoryMiB: 512}
+      responses:
+        '202':
+          description: 订单、环境和异步任务已在同一事务中创建
+          headers:
+            Location: {schema: {type: string}}
+            Operation-Location: {schema: {type: string}}
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: '#/components/schemas/Accepted'}
+                  - type: object
+                    required: [orderId]
+                    properties:
+                      orderId: {$ref: '#/components/schemas/CommerceID'}
+        '409': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{projectId}/orders/{orderId}:
+    get:
+      operationId: getOrder
+      summary: 查询订单快照、环境状态、当月流量及到期时间
+      security:
+        - oauth: ['commerce:write']
+      parameters:
+        - {$ref: '#/components/parameters/Project'}
+        - {$ref: '#/components/parameters/Order'}
+      responses:
+        '200':
+          description: 订单详情
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Order'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{projectId}/orders/{orderId}/renew:
+    post:
+      operationId: renewOrder
+      summary: 对有效期或保留期内的订单续费
+      description: 从原到期日与当前时间中的较晚者起算。每笔续费使用唯一的幂等键；同订单、同键、同天数重放始终返回原结果。
+      security:
+        - oauth: ['commerce:write']
+      parameters:
+        - {$ref: '#/components/parameters/Project'}
+        - {$ref: '#/components/parameters/Order'}
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 128}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [days]
+              additionalProperties: false
+              properties:
+                days: {type: integer, minimum: 1, maximum: 3650}
+            example: {days: 30}
+      responses:
+        '200':
+          description: 本次续费完成后的到期时间
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [orderId, expiresAt]
+                properties:
+                  orderId: {$ref: '#/components/schemas/CommerceID'}
+                  expiresAt: {type: string, format: date-time}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{projectId}/sso:
+    post:
+      operationId: issuePortalLink
+      summary: 签发指定客户的用户面板一次性登录链接
+      description: 链接仅 60 秒有效，属于敏感信息，调用方必须先核验登录用户归属，禁止记录链接。
+      security:
+        - oauth: ['commerce:write']
+      parameters:
+        - {$ref: '#/components/parameters/Project'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId]
+              additionalProperties: false
+              properties:
+                userId: {$ref: '#/components/schemas/CommerceID'}
+      responses:
+        '200':
+          description: 直接跳转至 url；请保留完整的 URL 片段
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [url, expiresAt]
+                properties:
+                  url: {type: string, format: uri-reference}
+                  expiresAt: {type: string, format: date-time}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{projectId}/environments:
+    parameters:
+      - {$ref: '#/components/parameters/Project'}
+    get:
+      operationId: listEnvironments
+      summary: 分页查询未删除的环境
+      parameters:
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+        - {name: phase, in: query, schema: {$ref: '#/components/schemas/Phase'}}
+        - {name: clientReferenceId, in: query, schema: {type: string}}
+      responses:
+        '200':
+          description: 按创建时间倒序
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Environment'}}
+                  nextCursor: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: createEnvironment
+      summary: 按模板创建环境并预占资源
+      security:
+        - oauth: ['environment:write']
+      parameters:
+        - {$ref: '#/components/parameters/Key'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Create'}
+            example:
+              name: dev-web
+              templateId: tpl_nginx
+              resources:
+                requests: {cpuMilli: 500, memoryMiB: 512}
+                limits: {cpuMilli: 500, memoryMiB: 512, pids: 256}
+              lifecycle: {ttlSeconds: 3600}
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/environments/{environmentId}:
+    parameters:
+      - {$ref: '#/components/parameters/Environment'}
+    get:
+      operationId: getEnvironment
+      summary: 读取环境详情与配置版本
+      responses:
+        '200':
+          description: 详情
+          headers:
+            ETag: {schema: {type: string}, example: '"revision-1"'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Environment'}
+        default: {$ref: '#/components/responses/Error'}
+    patch:
+      operationId: updateEnvironment
+      summary: 修改普通环境的 CPU、内存、PID 和生命周期，未传字段保留
+      security:
+        - oauth: ['environment:write']
+      parameters:
+        - {$ref: '#/components/parameters/Key'}
+        - {$ref: '#/components/parameters/Revision'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Patch'}
+            example:
+              resources:
+                requests: {cpuMilli: 1000}
+                limits: {cpuMilli: 1000}
+          application/merge-patch+json:
+            schema: {$ref: '#/components/schemas/Patch'}
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        '412': {$ref: '#/components/responses/Error'}
+        '428': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: deleteEnvironment
+      summary: 删除环境并回收网络及配额
+      security:
+        - oauth: ['environment:write']
+      parameters:
+        - {$ref: '#/components/parameters/Key'}
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/environments/{environmentId}/actions/start:
+    post:
+      operationId: startEnvironment
+      summary: 启动已停止的环境
+      security:
+        - oauth: ['environment:operate']
+      parameters:
+        - {$ref: '#/components/parameters/Environment'}
+        - {$ref: '#/components/parameters/Key'}
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/environments/{environmentId}/actions/stop:
+    post:
+      operationId: stopEnvironment
+      summary: 停止运行中的环境并保留资源
+      security:
+        - oauth: ['environment:operate']
+      parameters:
+        - {$ref: '#/components/parameters/Environment'}
+        - {$ref: '#/components/parameters/Key'}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                gracePeriodSeconds: {type: integer, minimum: 1, maximum: 300}
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/environments/{environmentId}/actions/restart:
+    post:
+      operationId: restartEnvironment
+      summary: 重启运行中的环境
+      security:
+        - oauth: ['environment:operate']
+      parameters:
+        - {$ref: '#/components/parameters/Environment'}
+        - {$ref: '#/components/parameters/Key'}
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/environments/{environmentId}/metrics:
+    get:
+      operationId: getEnvironmentMetrics
+      summary: 查询最近的监控采样和本月收发字节数
+      parameters:
+        - {$ref: '#/components/parameters/Environment'}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 5760, default: 120}}
+      responses:
+        '200':
+          description: 最近 limit 条采样按采集时间升序排列，月流量按 UTC 自然月统计
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Metrics'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/environments/{environmentId}/actions/ports:
+    post:
+      operationId: replaceEnvironmentPorts
+      summary: 替换端口配置并重建容器
+      description: 须提交完整的端口列表，并符合原模板的端口和健康检查策略。重建会中断服务。
+      security:
+        - oauth: ['environment:write']
+      parameters:
+        - {$ref: '#/components/parameters/Environment'}
+        - {$ref: '#/components/parameters/Key'}
+        - {$ref: '#/components/parameters/Revision'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ports]
+              additionalProperties: false
+              properties:
+                ports: {$ref: '#/components/schemas/RequestedPorts'}
+            example:
+              ports: [{name: http, containerPort: 80, protocol: TCP, exposure: PROJECT}]
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        '412': {$ref: '#/components/responses/Error'}
+        '428': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/environments/{environmentId}/actions/reinstall:
+    post:
+      operationId: reinstallEnvironment
+      summary: 按当前配置重装环境，不延长有效期
+      description: 重建容器会中断服务，执行前请备份所需数据。
+      security:
+        - oauth: ['environment:write']
+      parameters:
+        - {$ref: '#/components/parameters/Environment'}
+        - {$ref: '#/components/parameters/Key'}
+        - {$ref: '#/components/parameters/Revision'}
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        '412': {$ref: '#/components/responses/Error'}
+        '428': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/environments/{environmentId}/events:
+    get:
+      operationId: listEnvironmentEvents
+      summary: 环境事件
+      parameters:
+        - {$ref: '#/components/parameters/Environment'}
+        - {$ref: '#/components/parameters/Limit'}
+        - {$ref: '#/components/parameters/Cursor'}
+      responses:
+        '200':
+          description: 按事件时间倒序
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/Event'}}
+                  nextCursor: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/environments/{environmentId}/logs:
+    get:
+      operationId: getLogs
+      summary: 读取最近的标准输出和错误日志
+      security:
+        - oauth: ['environment:logs']
+      parameters:
+        - {$ref: '#/components/parameters/Environment'}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 1000, default: 200}}
+        - {name: since, in: query, schema: {type: string, format: date-time}}
+      responses:
+        '200':
+          description: 不超过 256 KiB 的原始日志帧，命中敏感词的内容会被替换
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {type: string}}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/operations/{operationId}:
+    get:
+      operationId: getOperation
+      summary: 查询异步操作
+      parameters:
+        - {$ref: '#/components/parameters/Operation'}
+      responses:
+        '200':
+          description: 操作进度与结果
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Operation'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/operations/{operationId}/actions/retry:
+    post:
+      operationId: retryOperation
+      summary: 重试最近的可重试失败操作，需具备原操作权限
+      security:
+        - oauth: ['environment:write']
+        - oauth: ['environment:operate']
+      parameters:
+        - {$ref: '#/components/parameters/Operation'}
+        - {$ref: '#/components/parameters/Key'}
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+webhooks:
+  environmentStatusChanged:
+    post:
+      operationId: receiveEnvironmentStatus
+      summary: 仅向预登记的 HTTPS 地址投递
+      security: []
+      parameters:
+        - {name: X-Webhook-Event-ID, in: header, required: true, schema: {type: string}}
+        - {name: X-Webhook-Timestamp, in: header, required: true, schema: {type: integer, format: int64}}
+        - name: X-Webhook-Signature
+          in: header
+          required: true
+          description: v1= 加上 HMAC-SHA256 密钥签名的十六进制，签名原文为时间戳、英文句点、原始请求体
+          schema: {type: string, pattern: '^v1=[0-9a-f]{64}$'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/WebhookEvent'}
+      responses:
+        '2XX': {description: 接收成功，须按 eventId 去重}
+components:
+  securitySchemes:
+    oauth:
+      type: oauth2
+      description: client_id 和 client_secret 必须放在表单中
+      flows:
+        clientCredentials:
+          tokenUrl: /oauth2/token
+          scopes:
+            'environment:read': 查询项目、模板、套餐、环境、监控、事件和操作
+            'environment:write': 创建、更新、改端口、重装和删除
+            'environment:operate': 启停和重启
+            'environment:logs': 读取日志
+            'commerce:write': 下单、查询订单、续费和签发客户登录链接
+  parameters:
+    Project: {name: projectId, in: path, required: true, schema: {type: string}, example: prj_demo}
+    Environment: {name: environmentId, in: path, required: true, schema: {type: string}}
+    Operation: {name: operationId, in: path, required: true, schema: {type: string}}
+    Order: {name: orderId, in: path, required: true, schema: {$ref: '#/components/schemas/CommerceID'}}
+    Revision: {name: If-Match, in: header, required: true, schema: {type: string}, example: '"revision-1"'}
+    Key:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: 保留 24 小时，网络超时重放应使用原键和相同参数
+      schema: {type: string, minLength: 1, maxLength: 128}
+    Limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+    Cursor: {name: cursor, in: query, schema: {type: string}, description: 透传上页的 nextCursor，空串表示结束}
+  responses:
+    Health:
+      description: 服务可用
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [status]
+            properties:
+              status: {type: string, enum: [ok, ready]}
+    Error:
+      description: 参数错误、未授权、资源不存在、状态或配额冲突、能力不支持或服务不可用
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error, requestId]
+            properties:
+              error: {$ref: '#/components/schemas/Problem'}
+              requestId: {type: string}
+    Accepted:
+      description: 已受理，异步操作尚需查询
+      headers:
+        Location: {schema: {type: string}}
+        Operation-Location: {schema: {type: string}}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Accepted'}
+  schemas:
+    Accepted:
+      type: object
+      required: [environmentId, operationId, phase, status, createdAt]
+      properties:
+        environmentId: {type: string}
+        operationId: {type: string}
+        retriedOperationId: {type: string}
+        resourceId: {type: string}
+        phase: {$ref: '#/components/schemas/Phase'}
+        status: {$ref: '#/components/schemas/OperationStatus'}
+        resolvedTemplateVersion: {type: integer}
+        createdAt: {type: string, format: date-time}
+    CommerceID:
+      type: string
+      pattern: '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$'
+    Placement:
+      type: object
+      properties:
+        nodeId: {type: string, maxLength: 128, description: 指定目标节点，省略即自动调度}
+        region: {type: string, maxLength: 128, description: 限定区域，同时指定节点时两者均须满足}
+    PortCount:
+      type: integer
+      minimum: 0
+      maximum: 10
+      description: 0 表示沿用全部可发布端口，正数为保留的前 N 个，NONE 不计入
+    Contract:
+      type: object
+      properties:
+        templateId: {type: string, minLength: 1, maxLength: 128}
+        cpu: {type: number, minimum: 0.1, maximum: 8, multipleOf: 0.1, description: 单位为核，0.5 对应 500 毫核}
+        memoryMiB: {$ref: '#/components/schemas/Memory'}
+        diskGiB: {$ref: '#/components/schemas/Disk'}
+        bandwidthMbps: {type: integer, minimum: 0, maximum: 1000000, description: 合同带宽，仅记录、不执行限速}
+        trafficGiB: {type: integer, minimum: 0, maximum: 1000000000, description: 每月收发合计，0 为不限}
+        portCount: {$ref: '#/components/schemas/PortCount'}
+        durationDays: {type: integer, minimum: 1, maximum: 3650}
+    Product:
+      allOf:
+        - {$ref: '#/components/schemas/Contract'}
+        - type: object
+          required: [productId, name, templateId, cpu, memoryMiB, diskGiB, bandwidthMbps, trafficGiB, portCount, durationDays, graceDays, enabled]
+          properties:
+            productId: {$ref: '#/components/schemas/CommerceID'}
+            name: {type: string}
+            graceDays: {type: integer, minimum: 0, maximum: 365, description: 到期保留天数，0 表示到期直接回收}
+            enabled: {type: boolean}
+    CreateOrder:
+      type: object
+      allOf:
+        - {$ref: '#/components/schemas/Contract'}
+        - {$ref: '#/components/schemas/Placement'}
+      unevaluatedProperties: false
+      required: [orderId, userId, productId]
+      properties:
+        orderId: {$ref: '#/components/schemas/CommerceID'}
+        userId: {$ref: '#/components/schemas/CommerceID'}
+        productId: {$ref: '#/components/schemas/CommerceID'}
+        name: {$ref: '#/components/schemas/Name'}
+    Order:
+      type: object
+      required: [orderId, userId, product, environmentId, name, phase, suspension, createdAt, expiresAt, purgeAt, rxBytes, txBytes, endpoints]
+      properties:
+        orderId: {$ref: '#/components/schemas/CommerceID'}
+        userId: {$ref: '#/components/schemas/CommerceID'}
+        product: {$ref: '#/components/schemas/Product', description: 开通时的套餐快照}
+        environmentId: {type: string}
+        name: {type: string}
+        nodeId: {type: string}
+        phase: {$ref: '#/components/schemas/Phase'}
+        suspension: {type: string, enum: ['', EXPIRED, DISABLED, TRAFFIC, CLOSED], description: 空字符串表示未被商业策略暂停}
+        createdAt: {type: string, format: date-time}
+        expiresAt: {type: string, format: date-time}
+        purgeAt: {type: string, format: date-time}
+        rxBytes: {type: integer, format: int64}
+        txBytes: {type: integer, format: int64}
+        endpoints: {type: array, items: {$ref: '#/components/schemas/Endpoint'}}
+    Metrics:
+      type: object
+      required: [items, month, rxBytes, txBytes]
+      properties:
+        month: {type: string, pattern: '^[0-9]{4}-[0-9]{2}$'}
+        rxBytes: {type: integer, format: int64}
+        txBytes: {type: integer, format: int64}
+        items:
+          type: array
+          items:
+            type: object
+            required: [collectedAt, state, cpuPercent, memoryBytes, diskBytes, rxBytesPerSecond, txBytesPerSecond]
+            properties:
+              collectedAt: {type: string, format: date-time}
+              state: {type: string, enum: [MISSING, RUNNING, STOPPED, UNHEALTHY]}
+              cpuPercent: {type: number}
+              memoryBytes: {type: integer, format: int64}
+              diskBytes: {type: [integer, 'null'], format: int64}
+              rxBytesPerSecond: {type: integer, format: int64}
+              txBytesPerSecond: {type: integer, format: int64}
+    Problem:
+      type: object
+      required: [code, message, retryable]
+      properties:
+        code: {type: string}
+        message: {type: string}
+        retryable: {type: boolean}
+        details: {type: object}
+    Phase:
+      type: string
+      enum: [PENDING, SCHEDULING, PULLING_IMAGE, PROVISIONING, RUNNING, STOPPING, STOPPED, UPDATING, EXPIRING, FAILED, DELETING, DELETED]
+    OperationStatus:
+      type: string
+      enum: [QUEUED, RUNNING, SUCCEEDED, FAILED, CANCELED]
+    Operation:
+      type: object
+      required: [id, projectId, type, resourceId, environmentName, targetRevision, status, progress, createdAt]
+      properties:
+        id: {type: string}
+        projectId: {type: string}
+        type:
+          type: string
+          enum: [CREATE_ENVIRONMENT, UPDATE_ENVIRONMENT, STOP_ENVIRONMENT, START_ENVIRONMENT, RESTART_ENVIRONMENT, DELETE_ENVIRONMENT, PORTS_ENVIRONMENT, REINSTALL_ENVIRONMENT]
+        resourceId: {type: string}
+        environmentName: {type: string}
+        targetRevision: {type: integer}
+        status: {$ref: '#/components/schemas/OperationStatus'}
+        progress: {type: integer, minimum: 0, maximum: 100}
+        retriedOperationId: {type: string}
+        error: {$ref: '#/components/schemas/Problem'}
+        createdAt: {type: string, format: date-time}
+        startedAt: {type: string, format: date-time}
+        finishedAt: {type: string, format: date-time}
+    NodeCapacity:
+      type: object
+      required: [cpuMilli, memoryMiB, ephemeralDiskGiB]
+      properties:
+        cpuMilli: {type: integer}
+        memoryMiB: {type: integer}
+        ephemeralDiskGiB: {type: integer}
+    FleetNode:
+      type: object
+      required: [id, status, enabled, local, allocatable, reserved]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        status: {type: string, enum: [UNREGISTERED, REGISTERING, READY, DRAINING, UNREACHABLE, DISABLED]}
+        lastHeartbeat: {type: string, format: date-time}
+        dockerVersion: {type: string}
+        diskQuota: {type: boolean}
+        enabled: {type: boolean}
+        local: {type: boolean}
+        allocatable: {$ref: '#/components/schemas/NodeCapacity'}
+        reserved: {$ref: '#/components/schemas/NodeCapacity'}
+        region: {type: string}
+        group: {type: string}
+        line: {type: string}
+        cpuPercent: {type: integer}
+        memoryPercent: {type: integer}
+        physicalCpuMilli: {type: integer}
+        physicalMemoryMiB: {type: integer}
+        portStart: {type: integer}
+        portEnd: {type: integer}
+        portUsed: {type: integer}
+        environments: {type: integer}
+        maintenance: {type: boolean}
+        autoRepair: {type: [boolean, 'null']}
+    Overview:
+      type: object
+      required: [projectId, displayName, defaultTTLSeconds, quota, reserved, node, nodes, allowPublicPorts, webhookId]
+      properties:
+        projectId: {type: string}
+        displayName: {type: string}
+        defaultTTLSeconds: {type: integer}
+        quota: {$ref: '#/components/schemas/Quota'}
+        reserved: {$ref: '#/components/schemas/Quota'}
+        allowPublicPorts: {type: boolean}
+        webhookId: {type: string, description: 未配置时为空字符串}
+        node: {$ref: '#/components/schemas/FleetNode', description: 兼容单节点客户端的代表节点}
+        nodes: {type: array, items: {$ref: '#/components/schemas/FleetNode'}}
+    Quota:
+      type: object
+      required: [cpuMilli, memoryMiB, ephemeralDiskGiB, environments]
+      properties:
+        cpuMilli: {type: integer}
+        memoryMiB: {type: integer}
+        ephemeralDiskGiB: {type: integer}
+        environments: {type: integer}
+    CPU:
+      type: integer
+      minimum: 100
+      maximum: 8000
+      multipleOf: 100
+      description: 1000 表示一核，同时受模板和配额约束
+    Memory: {type: integer, minimum: 128, maximum: 32768, description: 单位 MiB}
+    Disk: {type: integer, minimum: 0, maximum: 200, description: 单位 GiB，默认省略，启用需要节点支持}
+    Requests:
+      type: object
+      additionalProperties: false
+      properties:
+        cpuMilli: {$ref: '#/components/schemas/CPU'}
+        memoryMiB: {$ref: '#/components/schemas/Memory'}
+        ephemeralDiskGiB: {$ref: '#/components/schemas/Disk'}
+    Limits:
+      type: object
+      additionalProperties: false
+      properties:
+        cpuMilli: {$ref: '#/components/schemas/CPU'}
+        memoryMiB: {$ref: '#/components/schemas/Memory'}
+        ephemeralDiskGiB: {$ref: '#/components/schemas/Disk'}
+        pids: {type: integer, minimum: 64, maximum: 4096}
+    Resources:
+      type: object
+      description: CPU、内存与临时盘在 requests 和 limits 中必须相等
+      additionalProperties: false
+      required: [requests, limits]
+      properties:
+        requests:
+          allOf:
+            - {$ref: '#/components/schemas/Requests'}
+            - {type: object, required: [cpuMilli, memoryMiB]}
+        limits:
+          allOf:
+            - {$ref: '#/components/schemas/Limits'}
+            - {type: object, required: [cpuMilli, memoryMiB]}
+    Lifecycle:
+      type: object
+      additionalProperties: false
+      properties:
+        ttlSeconds: {type: integer, minimum: 600, maximum: 2592000, description: 自创建起算，普通环境缺省使用项目 defaultTTLSeconds；订单有效期请读取 status.expiresAt}
+        stopGracePeriodSeconds: {type: integer, minimum: 1, maximum: 300, description: 创建时缺省为 20}
+        deleteOnExpiry: {type: boolean, const: true}
+    Name: {type: string, pattern: '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'}
+    Port:
+      type: object
+      required: [name, containerPort, protocol, exposure]
+      properties:
+        name: {$ref: '#/components/schemas/Name'}
+        containerPort: {type: integer, minimum: 1, maximum: 65535}
+        protocol: {type: string, enum: [TCP, UDP]}
+        exposure: {type: string, enum: [NONE, PROJECT, PUBLIC], description: PROJECT 仅在宿主机回环地址发布；PUBLIC 默认禁止}
+    RequestedPorts:
+      type: array
+      maxItems: 10
+      items:
+        $ref: '#/components/schemas/Port'
+        unevaluatedProperties: false
+    Probe:
+      type: object
+      additionalProperties: false
+      required: [type, portName, path, intervalSeconds, timeoutSeconds, failureThreshold]
+      properties:
+        type: {type: string, const: HTTP}
+        portName: {type: string}
+        path: {type: string, pattern: '^/[a-zA-Z0-9._/-]*$', maxLength: 512}
+        intervalSeconds: {type: integer, minimum: 1, maximum: 60}
+        timeoutSeconds: {type: integer, minimum: 1, maximum: 30}
+        failureThreshold: {type: integer, minimum: 1, maximum: 10}
+    Template:
+      type: object
+      required: [id, name, version, image, pullPolicy, ports, allowedEnv, resourcePolicy]
+      properties:
+        id: {type: string}
+        projectId: {type: string}
+        name: {type: string}
+        description: {type: string}
+        version: {type: integer}
+        image: {type: string}
+        volumePath: {type: string}
+        runAs: {type: string}
+        pullPolicy: {type: string}
+        ports: {type: array, items: {$ref: '#/components/schemas/Port'}}
+        allowedEnv: {type: array, items: {type: string}}
+        healthCheck: {$ref: '#/components/schemas/Probe'}
+        resourcePolicy:
+          type: object
+          properties:
+            minCpuMilli: {type: integer}
+            maxCpuMilli: {type: integer}
+            minMemoryMiB: {type: integer}
+            maxMemoryMiB: {type: integer}
+            minDiskGiB: {type: integer}
+            maxDiskGiB: {type: integer}
+            defaultPids: {type: integer}
+    Create:
+      type: object
+      allOf:
+        - {$ref: '#/components/schemas/Placement'}
+      unevaluatedProperties: false
+      required: [name, templateId, resources]
+      properties:
+        name: {$ref: '#/components/schemas/Name'}
+        templateId: {type: string, minLength: 1, maxLength: 128}
+        templateVersion: {type: integer, minimum: 1}
+        portCount: {$ref: '#/components/schemas/PortCount'}
+        clientReferenceId: {type: string, maxLength: 255}
+        description: {type: string, maxLength: 2048}
+        resources: {$ref: '#/components/schemas/Resources'}
+        lifecycle: {$ref: '#/components/schemas/Lifecycle'}
+        healthCheck: {$ref: '#/components/schemas/Probe'}
+        ports: {$ref: '#/components/schemas/RequestedPorts'}
+        env:
+          type: array
+          maxItems: 128
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, value]
+            properties:
+              name: {type: string, pattern: '^[A-Za-z_][A-Za-z_0-9]{0,127}$'}
+              value: {type: string, maxLength: 4096, description: 仅限非敏感信息}
+        labels:
+          type: object
+          maxProperties: 32
+          additionalProperties: {type: string}
+        callback:
+          type: object
+          required: [webhookId]
+          additionalProperties: false
+          properties:
+            webhookId: {type: string, minLength: 1, maxLength: 128}
+    Patch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        resources:
+          type: object
+          description: 修改 CPU、内存时同步修改 requests 与 limits；不能改变磁盘大小
+          additionalProperties: false
+          properties:
+            requests: {$ref: '#/components/schemas/Requests'}
+            limits: {$ref: '#/components/schemas/Limits'}
+        lifecycle: {$ref: '#/components/schemas/Lifecycle'}
+    Endpoint:
+      allOf:
+        - {$ref: '#/components/schemas/Port'}
+        - type: object
+          properties:
+            host: {type: string}
+            hostPort: {type: integer}
+            url: {type: string}
+    Environment:
+      type: object
+      required: [id, projectId, name, revision, resourceRevision, spec, status, createdAt, updatedAt]
+      properties:
+        id: {type: string}
+        projectId: {type: string}
+        name: {type: string}
+        clientReferenceId: {type: string}
+        orderId: {type: string, description: 仅套餐环境返回，资源和有效期由订单管理}
+        description: {type: string}
+        revision: {type: integer, description: 配置版本，用于 If-Match}
+        resourceRevision: {type: integer, description: 状态事件版本，用于处理回调乱序}
+        spec:
+          type: object
+          required: [templateId, templateVersion, resources, resolvedImage, readOnlyRootFilesystem]
+          properties:
+            name: {type: string}
+            nodeId: {type: string, description: 显式指定的节点，实际调度结果见 status.nodeId}
+            region: {type: string}
+            portCount: {$ref: '#/components/schemas/PortCount'}
+            clientReferenceId: {type: string}
+            description: {type: string}
+            labels: {type: object, additionalProperties: {type: string}}
+            callback:
+              type: object
+              properties:
+                webhookId: {type: string}
+            templateId: {type: string}
+            templateVersion: {type: integer}
+            resources: {$ref: '#/components/schemas/Resources'}
+            lifecycle: {$ref: '#/components/schemas/Lifecycle'}
+            ports: {type: array, items: {$ref: '#/components/schemas/Port'}}
+            env: {type: array, items: {type: object}}
+            healthCheck: {$ref: '#/components/schemas/Probe'}
+            resolvedImage: {type: string}
+            pullPolicy: {type: string}
+            readOnlyRootFilesystem: {type: boolean}
+            command: {type: array, items: {type: string}}
+            entryPoint: {type: array, items: {type: string}}
+            runAs: {type: string}
+            volumePath: {type: string}
+            hostPorts: {type: object, additionalProperties: {type: integer, minimum: 1, maximum: 65535}}
+        status:
+          type: object
+          required: [desiredState, phase, observedRevision]
+          properties:
+            desiredState: {type: string, enum: [RUNNING, STOPPED, DELETED]}
+            phase: {$ref: '#/components/schemas/Phase'}
+            observedRevision: {type: integer}
+            nodeId: {type: string}
+            reason: {type: string}
+            message: {type: string}
+            startedAt: {type: string, format: date-time}
+            expiresAt: {type: string, format: date-time}
+            endpoints: {type: array, items: {$ref: '#/components/schemas/Endpoint'}}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    Event:
+      type: object
+      required: [eventId, eventType, resourceRevision, occurredAt, currentPhase]
+      properties:
+        eventId: {type: string}
+        eventType: {type: string, const: environment.status.changed}
+        resourceRevision: {type: integer}
+        previousPhase: {type: string}
+        currentPhase: {$ref: '#/components/schemas/Phase'}
+        reason: {type: string}
+        occurredAt: {type: string, format: date-time}
+    WebhookEvent:
+      type: object
+      required: [eventId, eventType, schemaVersion, resourceRevision, occurredAt, projectId, data]
+      properties:
+        eventId: {type: string}
+        eventType: {type: string, const: environment.status.changed}
+        schemaVersion: {type: string, const: '1.0'}
+        resourceRevision: {type: integer}
+        occurredAt: {type: string, format: date-time}
+        projectId: {type: string}
+        data:
+          type: object
+          required: [environmentId, operationId, previousPhase, currentPhase]
+          properties:
+            environmentId: {type: string}
+            operationId: {type: string}
+            previousPhase: {type: string}
+            currentPhase: {$ref: '#/components/schemas/Phase'}

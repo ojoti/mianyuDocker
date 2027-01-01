@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>我的环境 · mianyuDocker</title>
+  <link rel="icon" href="/portal/mark.png">
+  <link rel="stylesheet" href="/portal/portal.css">
+  <script type="module" src="/portal/portal.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <img alt="" src="/portal/mark.png" width="32" height="32">
+      <strong>mianyuDocker</strong>
+      <span class="space"></span>
+      <span id="user"></span>
+      <button id="logout" aria-label="退出登录" title="退出登录" hidden><svg aria-hidden="true"><use href="/portal/icons.svg#log-out"/></svg></button>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="top">
+      <h1>我的环境</h1>
+      <span class="space"></span>
+      <button id="refresh" aria-label="刷新" title="刷新" hidden><svg aria-hidden="true"><use href="/portal/icons.svg#refresh-cw"/></svg></button>
+    </div>
+    <p id="notice" role="status">正在验证登录状态…</p>
+    <div id="quota"></div>
+    <div id="orders"></div>
+  </main>
+  <dialog aria-labelledby="prompt">
+    <h2 id="prompt"></h2>
+    <p id="impact"></p>
+    <div class="tools"><button id="cancel">取消</button><button id="confirm">确认</button></div>
+  </dialog>
+</body>
+</html>

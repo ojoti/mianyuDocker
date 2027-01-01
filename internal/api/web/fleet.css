@@ -1,0 +1,22 @@
+.fleet .toolbar {flex-wrap:wrap}
+.fleet th:nth-child(n) {width:auto}
+.fleet th:nth-child(2) {width:110px}
+.fleet th:nth-child(5) {width:145px}
+.fleet th:nth-child(6) {width:128px}
+.fleet td,.fleet time {font-variant-numeric:tabular-nums}
+.fleet-alerts {max-height:350px;overflow:auto}
+.fleet-port-hint {display:block;margin-top:12px}
+#fleet-form p {overflow-wrap:anywhere}
+.fleet-month,.fleet-time,#fleet-metrics figcaption {
+  display:flex;align-items:center;gap:6px 14px;justify-content:space-between;flex-wrap:wrap
+}
+.fleet-month {padding-bottom:10px;border-bottom:1px solid var(--line);margin-bottom:12px}
+#fleet-metrics figure {margin:14px 0 0}
+#fleet-metrics canvas {display:block;margin-top:6px;width:100%;height:55px}
+#fleet-metrics figcaption {color:var(--muted)}
+#fleet-metrics strong {color:var(--ink);font-size:13px;font-variant-numeric:tabular-nums}
+@media (max-width:1150px) {
+  .fleet th:nth-child(2) {width:95px}
+  .fleet th:nth-child(5) {width:104px}
+  .fleet th:nth-child(6) {width:118px}
+}

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mianyuDocker · 容器云控制台</title>
+  <link rel="icon" href="/assets/mark.png">
+  <link rel="stylesheet" href="/assets/console.css">
+  <link rel="stylesheet" href="/assets/tools.css">
+  <link rel="stylesheet" href="/assets/fleet.css">
+  <link rel="stylesheet" href="/assets/admin.css">
+  <script type="module" src="/assets/console.js"></script>
+</head>
+<body>
+  <main id="login" class="login">
+    <div class="login-top">
+      <div class="brand"><img src="/assets/mark.png" alt="">mianyuDocker</div>
+      <a href="/openapi.yaml" download><svg><use href="/assets/icons.svg#download"/></svg>OpenAPI</a>
+    </div>
+    <form id="credentials" class="credentials" method="post" action="/console/login">
+      <img src="/assets/mark.png" class="mark" alt="">
+      <h1>登录控制台</h1>
+      <label>管理员账号
+        <span class="field"><svg><use href="/assets/icons.svg#user"/></svg><input name="username" autocomplete="username" required value="admin" maxlength="128"></span>
+      </label>
+      <label>登录密码
+        <span class="field"><svg><use href="/assets/icons.svg#lock-keyhole"/></svg>
+          <input name="password" type="password" required autocomplete="current-password" placeholder="请输入管理密码" maxlength="1024">
+          <button type="button" class="tool" data-action="reveal" aria-label="显示密码" title="显示密码"><svg><use href="/assets/icons.svg#eye"/></svg></button>
+        </span>
+      </label>
+      <label>动态口令 <small>已启用时必填</small>
+        <span class="field"><svg><use href="/assets/icons.svg#shield-check"/></svg>
+        <input name="otp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6 位验证码"></span>
+      </label>
+      <div class="form-error" role="alert"></div>
+      <button class="primary" type="submit">登录<svg><use href="/assets/icons.svg#arrow-right"/></svg></button>
+    </form>
+    <div class="login-base"><span>mianyuDocker · 容器云平台</span><span id="service"></span></div>
+  </main>
+  <div id="shell" hidden>
+    <header>
+      <div class="brand"><img src="/assets/mark.png" alt=""><span id="brand-name">mianyuDocker</span></div>
+      <button class="tool" data-action="nav" title="切换导航" aria-label="切换导航"><svg><use href="/assets/icons.svg#panel-left"/></svg></button>
+      <div class="breadcrumb"><span>工作空间</span><svg><use href="/assets/icons.svg#chevron-right"/></svg><span id="crumb"></span></div>
+      <div class="spacer"></div>
+      <button id="node-link" data-action="nodes" class="simple"></button>
+      <span class="separator"></span>
+      <button class="simple profile" data-action="account" aria-label="管理员菜单" aria-expanded="false">
+        <span class="avatar">A</span><span>admin</span><svg><use href="/assets/icons.svg#chevron-down"/></svg>
+      </button>
+      <button class="popup" data-action="logout" id="logout" hidden><svg><use href="/assets/icons.svg#log-out"/></svg>退出登录</button>
+    </header>
+    <div id="shade" data-action="nav"></div>
+    <aside>
+      <div class="project"><svg><use href="/assets/icons.svg#folder-kanban"/></svg><div><small>当前项目</small><strong id="project"></strong></div></div>
+      <nav></nav>
+      <div class="aside-end"><img src="/assets/mark.png" alt="">控制台 v1.4</div>
+    </aside>
+    <main class="workspace">
+      <div class="heading"><h1 id="title"></h1><div class="spacer"></div>
+        <button class="tool bordered" data-action="refresh" aria-label="刷新数据" title="刷新数据"><svg><use href="/assets/icons.svg#refresh-cw"/></svg></button>
+        <button class="primary" id="add" data-action="create"><svg><use href="/assets/icons.svg#plus"/></svg>创建环境</button>
+      </div>
+      <div id="notice" role="alert" hidden></div>
+      <div id="content"></div>
+    </main>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>
