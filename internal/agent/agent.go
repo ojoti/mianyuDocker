@@ -11,11 +11,12 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/config"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
-	dockerruntime "github.com/mianyu-cloud/mianyu-docker/internal/runtime/docker"
+	"github.com/ojoti/mianyuDocker/internal/config"
+	"github.com/ojoti/mianyuDocker/internal/model"
+	dockerruntime "github.com/ojoti/mianyuDocker/internal/runtime/docker"
 )
 
 type Runtime interface {
@@ -24,6 +25,7 @@ type Runtime interface {
 	PullImage(context.Context, string, string) error
 	Logs(context.Context, string, int, time.Time) ([]string, error)
 	CreateAndStart(context.Context, string, int64, model.EnvironmentSpec) ([]model.Endpoint, error)
+	Rebuild(context.Context, model.AgentTask) ([]model.Endpoint, bool, error)
 	Update(context.Context, string, model.EnvironmentSpec) ([]model.Endpoint, string, error)
 	Start(context.Context, string, model.EnvironmentSpec) ([]model.Endpoint, error)
 	Stop(context.Context, string, int) error
@@ -31,6 +33,12 @@ type Runtime interface {
 	Delete(context.Context, string) error
 	DeleteData(context.Context, string) error
 	RunTool(context.Context, model.AgentTask) (*model.ToolResult, error)
+}
+
+// A runtime without inventory support must never claim a failed CREATE is clean.
+type createReconciler interface {
+	ResumeCreate(context.Context, model.AgentTask) ([]model.Endpoint, bool, error)
+	CreateResourcesAbsent(context.Context, model.AgentTask) bool
 }
 
 type Agent struct {
@@ -61,24 +69,18 @@ func (a *Agent) Run(ctx context.Context) error {
 	defer cancel()
 	go a.keepAlive(ctx)
 	go a.sampleFleet(ctx)
-	poll := time.NewTicker(a.config.PollInterval)
-	defer poll.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-poll.C:
-			task, err := a.leaseTask(ctx)
-			if err != nil {
-				a.logger.Warn("task lease failed", "error", err)
-				continue
-			}
-			if task != nil && task.NodeID == a.config.ID {
-				a.execute(ctx, *task)
-			}
-		}
+	go a.reconcileResources(ctx)
+	n := a.config.Workers
+	if n <= 0 {
+		n = 4
 	}
+	var wg sync.WaitGroup
+	queue := &dispatch{tails: make(map[string]chan struct{})}
+	wg.Add(2)
+	go func() { defer wg.Done(); a.poll(ctx, queue, "work", min(n, 32)) }()
+	go func() { defer wg.Done(); a.poll(ctx, queue, "logs", 1) }()
+	wg.Wait()
+	return ctx.Err()
 }
 
 func (a *Agent) keepAlive(ctx context.Context) {
@@ -151,7 +153,7 @@ func (a *Agent) register(ctx context.Context) error {
 			MemoryMiB:        a.config.MemoryCapacityMiB,
 			EphemeralDiskGiB: a.config.DiskCapacityGiB,
 		},
-		Capabilities:  model.NodeCapabilities{DiskQuota: a.config.DiskQuotaSupported},
+		Capabilities:  model.NodeCapabilities{RestoreOnCreate: true, DiskQuota: a.config.DiskQuotaSupported, Bandwidth: a.config.BandwidthSupported, VolumeQuota: a.config.QuotaVolumeDriver != ""},
 		DockerVersion: version.Version,
 	}
 	return a.request(ctx, http.MethodPost, "/internal/v1/agents/register", registration, nil, nil)
@@ -162,8 +164,8 @@ func (a *Agent) heartbeat(ctx context.Context) error {
 	return a.request(ctx, http.MethodPost, path, map[string]string{"status": "ONLINE"}, nil, nil)
 }
 
-func (a *Agent) leaseTask(ctx context.Context) (*model.AgentTask, error) {
-	path := "/internal/v1/agents/" + url.PathEscape(a.config.ID) + "/tasks/lease"
+func (a *Agent) leaseTask(ctx context.Context, lane string) (*model.AgentTask, error) {
+	path := "/internal/v1/agents/" + url.PathEscape(a.config.ID) + "/tasks/lease?lane=" + lane
 	var task model.AgentTask
 	status, err := a.requestStatus(ctx, http.MethodPost, path, nil, &task)
 	if err != nil {
@@ -177,7 +179,11 @@ func (a *Agent) leaseTask(ctx context.Context) (*model.AgentTask, error) {
 
 func (a *Agent) execute(ctx context.Context, task model.AgentTask) {
 	parent := ctx
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Minute)
+	timeout := 8 * time.Minute
+	if task.Action == "LOGS" {
+		timeout = 9 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	a.logger.Info("executing task", "taskId", task.ID, "operationId", task.OperationID, "action", task.Action)
 	result := model.TaskResult{LeaseToken: task.LeaseToken}
@@ -187,33 +193,43 @@ func (a *Agent) execute(ctx context.Context, task model.AgentTask) {
 	case "LOGS":
 		result.Logs, err = a.runtime.Logs(ctx, task.EnvironmentID, task.LogLimit, task.LogSince)
 	case "TOOL":
+		if task.Tool != nil && task.Tool.Kind == "PTY" {
+			result.Tool, err = a.runPTY(ctx, task)
+			break
+		}
 		result.Tool, err = a.runtime.RunTool(ctx, task)
 	case "REINSTALL", "PORTS":
-		// Pull before removing the old container. Its data volume remains attached to the environment.
-		err = a.runtime.PullImage(ctx, task.Spec.ResolvedImage, task.Spec.PullPolicy)
-		if err == nil {
-			err = a.runtime.Delete(ctx, task.EnvironmentID)
-		}
-		if err == nil {
-			result.Endpoints, err = a.runtime.CreateAndStart(ctx, task.EnvironmentID, task.Revision, task.Spec)
-			result.Phase = model.PhaseRunning
-			if err == nil && task.DesiredState == model.DesiredStopped {
-				err = a.runtime.Stop(ctx, task.EnvironmentID, task.Spec.Lifecycle.StopGracePeriodSeconds)
-				result.Phase = model.PhaseStopped
-				result.Endpoints = nil
+		result.Endpoints, result.RolledBack, err = a.runtime.Rebuild(ctx, task)
+		result.Phase = task.DesiredState
+	case "CREATE":
+		result.Phase = model.PhaseRunning
+		reconciler, canInspect := a.runtime.(createReconciler)
+		if canInspect {
+			var resumed bool
+			result.Endpoints, resumed, err = reconciler.ResumeCreate(ctx, task)
+			if err != nil || resumed {
+				break
 			}
 		}
-	case "CREATE":
 		a.progress(ctx, task, model.PhasePullingImage, 30, "pulling image")
 		err = a.runtime.PullImage(ctx, task.Spec.ResolvedImage, task.Spec.PullPolicy)
 		if err != nil {
 			err = fmt.Errorf("pull image: %w", err)
+			result.Cleaned = canInspect && reconciler.CreateResourcesAbsent(ctx, task)
+			break
 		}
-		if err == nil {
-			a.progress(ctx, task, model.PhaseProvisioning, 60, "creating container")
+		a.progress(ctx, task, model.PhaseProvisioning, 60, "creating container")
+		if task.InitialRestore != nil {
+			if restore, ok := a.runtime.(interface {
+				RestoreAndStart(context.Context, model.AgentTask) ([]model.Endpoint, error)
+			}); ok {
+				result.Endpoints, err = restore.RestoreAndStart(ctx, task)
+			} else {
+				err = errors.New("runtime cannot restore on create")
+			}
+		} else {
 			result.Endpoints, err = a.runtime.CreateAndStart(ctx, task.EnvironmentID, task.Revision, task.Spec)
 		}
-		result.Phase = model.PhaseRunning
 	case "UPDATE":
 		a.progress(ctx, task, model.PhaseUpdating, 50, "updating container limits")
 		result.Endpoints, result.Phase, err = a.runtime.Update(ctx, task.EnvironmentID, task.Spec)
@@ -245,17 +261,14 @@ func (a *Agent) execute(ctx context.Context, task model.AgentTask) {
 	if err != nil {
 		result.Phase = model.PhaseFailed
 		result.Error = classifyError(task.Action, err)
-		if task.Action == "CREATE" && ctx.Err() == nil {
-			cleanup, stop := context.WithTimeout(ctx, 30*time.Second)
-			cleanupErr := a.runtime.Delete(cleanup, task.EnvironmentID)
-			if cleanupErr == nil && task.Spec.VolumePath != "" {
-				cleanupErr = a.runtime.DeleteData(cleanup, task.EnvironmentID)
-			}
-			stop()
-			result.Cleaned = cleanupErr == nil
-			if cleanupErr != nil {
-				result.Error = &model.OperationError{Code: "CLEANUP_FAILED", Message: "cleanup not confirmed; delete the environment"}
-			}
+		if result.RolledBack {
+			result.Phase = task.DesiredState
+			result.Error = &model.OperationError{Code: "REBUILD_ROLLED_BACK", Message: "rebuild failed; previous service restored"}
+		}
+		// Even a timed-out start may have already accepted application writes.
+		if task.Action == "CREATE" && !result.Cleaned {
+			result.Error.Retryable = false
+			result.Error.Message = "creation not confirmed; inspect node resources before explicit deletion"
 		}
 		// Docker errors can contain registry and application details; do not log request bodies.
 		a.logger.Error("task failed", "taskId", task.ID, "code", result.Error.Code)
@@ -283,7 +296,7 @@ func classifyError(action string, err error) *model.OperationError {
 	case errors.Is(err, dockerruntime.ErrTerminalDisabled):
 		code = "TERMINAL_DISABLED"
 		retryable = false
-	case errors.Is(err, dockerruntime.ErrDiskQuotaUnsupported):
+	case errors.Is(err, dockerruntime.ErrDiskQuotaUnsupported), errors.Is(err, dockerruntime.ErrPolicyUnsupported):
 		code = "CAPABILITY_UNSUPPORTED"
 		retryable = false
 	case strings.Contains(strings.ToLower(err.Error()), "pull"):

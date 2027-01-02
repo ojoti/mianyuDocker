@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 // Error codes aligned with the API documentation.

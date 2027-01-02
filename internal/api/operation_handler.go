@@ -5,7 +5,7 @@ import (
 	"strconv"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/mianyu-cloud/mianyu-docker/internal/store"
+	"github.com/ojoti/mianyuDocker/internal/store"
 )
 
 func (s *Server) handleOperations(w http.ResponseWriter, r *http.Request) {
@@ -42,7 +42,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if c.ProjectID != s.cfg.APIProjectID || c.TenantID != s.cfg.APITenantID {
+	primary := c.ProjectID == s.cfg.APIProjectID && c.TenantID == s.cfg.APITenantID
+	if !primary && r.Context().Value(ctxAdmin) != true {
 		s.failure(w, r, store.ErrForbidden)
 		return
 	}
@@ -75,9 +76,13 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	sendJSON(w, 200, map[string]any{"projectId": c.ProjectID, "quota": quota.Quota, "reserved": quota.Reserved,
+	hook := ""
+	if primary {
+		hook = s.cfg.WebhookID
+	}
+	sendJSON(w, 200, map[string]any{"projectId": c.ProjectID, "primary": primary, "quota": quota.Quota, "reserved": quota.Reserved,
 		"displayName": settings.Name, "defaultTTLSeconds": settings.TTL,
-		"node": node, "nodes": nodes, "allowPublicPorts": s.cfg.AllowPublicPorts, "webhookId": s.cfg.WebhookID})
+		"node": node, "nodes": nodes, "allowPublicPorts": s.cfg.AllowPublicPorts, "webhookId": hook})
 }
 
 func (s *Server) handleGetOperation(w http.ResponseWriter, r *http.Request) {

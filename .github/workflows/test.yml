@@ -1,0 +1,94 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: integration
+          POSTGRES_USER: integration
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U integration"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgres://integration:integration@127.0.0.1:5432/integration?sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.25.x'
+      - run: go mod verify
+      - run: go vet ./...
+      - name: Check SDK interpreters
+        run: |
+          python3 --version
+          php -n -v
+      - run: go test -count=1 -race ./...
+      - name: Console and customer portal in Chrome
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-audit --no-fund playwright-core@1.64.1
+          export NODE_PATH="$RUNNER_TEMP/browser/node_modules"
+          export TEST_CONSOLE_BROWSER
+          TEST_CONSOLE_BROWSER=$(command -v google-chrome)
+          go test -count=1 -run 'Browser$' ./internal/api
+      - name: Cold restore and CREATE replay on Docker Engine
+        run: MIANYU_TEST_DOCKER=1 go test -count=1 -run '^TestDocker(ColdRestore|CreateReplay)$' ./internal/runtime/docker ./internal/agent
+      - name: Check release contents and checksums
+        run: |
+          bash scripts/package.sh --source
+          cd dist
+          test "$(cat *.commit)" = "$GITHUB_SHA"
+          sha256sum --check *.sha256
+          unzip -tq *.zip
+      - name: Verify installer and operation scripts
+        run: |
+          for file in install.sh scripts/*.sh; do bash -n "$file"; done
+          bash scripts/ops.sh upgrade-image v2.0.0 --dry-run
+          bash scripts/ops.sh rollback 20270101T120000Z-deadbeef --confirm-restore --dry-run
+          bash scripts/installer-test.sh
+          bash scripts/ops-test.sh
+
+  powershell:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Windows PowerShell 5.1, no system installation
+        shell: powershell
+        run: |
+          .\scripts\install.ps1 -PrepareOnly
+          $before = (Get-FileHash .env).Hash
+          .\scripts\install.ps1 -PrepareOnly
+          if ((Get-FileHash .env).Hash -ne $before) { throw 'Secrets changed on reinstall' }
+          .\scripts\ops.ps1 upgrade-image v2.0.0 -DryRun
+          .\scripts\ops.ps1 rollback 20270101T120000Z-deadbeef -ConfirmRestore -DryRun
+          .\scripts\ops-test.ps1
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Real Docker, upgrade, snapshot restore and offline startup
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: bash scripts/docker-ci.sh

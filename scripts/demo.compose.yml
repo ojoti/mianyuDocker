@@ -1,0 +1,58 @@
+services:
+  demo-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_DB: demo
+      POSTGRES_PASSWORD: ${DEMO_DATABASE:?Run scripts/demo.sh}
+    tmpfs:
+      - /var/lib/postgresql/data:size=256m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "demo", "-d", "demo"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  control-plane:
+    build:
+      context: ..
+      target: control-plane
+    depends_on:
+      demo-db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18081:8080"
+    environment:
+      DATABASE_URL: postgres://demo:${DEMO_DATABASE}@demo-db:5432/demo?sslmode=disable
+      JWT_SECRET: ${DEMO_JWT:?}
+      AGENT_ID: demo-simulated
+      AGENT_TOKEN: ${DEMO_TOKEN:?}
+      CONSOLE_PASSWORD: ${DEMO_PASSWORD:?}
+      API_CLIENT_ID: demo-local
+      API_CLIENT_SECRET: ${DEMO_API_SECRET:?}
+      PUBLIC_BASE_URL: http://127.0.0.1:18081
+      MIGRATIONS_DIR: /app/migrations
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  simulated:
+    build:
+      context: ..
+      target: demo-agent
+    environment:
+      DEMO_TOKEN: ${DEMO_TOKEN:?}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 32
+
+networks:
+  default:
+    internal: true

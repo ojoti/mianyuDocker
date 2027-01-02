@@ -12,10 +12,11 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/mianyu-cloud/mianyu-docker/internal/auth"
-	"github.com/mianyu-cloud/mianyu-docker/internal/identity"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
-	"github.com/mianyu-cloud/mianyu-docker/internal/store"
+	"github.com/ojoti/mianyuDocker/internal/auth"
+	"github.com/ojoti/mianyuDocker/internal/identity"
+	"github.com/ojoti/mianyuDocker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/release"
+	"github.com/ojoti/mianyuDocker/internal/store"
 )
 
 func (s *Server) mountAdmin(m *http.ServeMux) {
@@ -73,7 +74,10 @@ func (s *Server) adminRead(resource string) http.HandlerFunc {
 				return
 			}
 			defer rows.Close()
-			policies := []clientPolicy{s.builtinClient()}
+			policies := []clientPolicy{}
+			if c.TenantID == s.cfg.APITenantID && c.ProjectID == s.cfg.APIProjectID {
+				policies = append(policies, s.builtinClient())
+			}
 			for rows.Next() {
 				var p clientPolicy
 				if err = rows.Scan(&p.ID, &p.Name, &p.Scopes, &p.CIDRs, &p.RPM, &p.Enabled); err != nil {
@@ -95,7 +99,7 @@ func (s *Server) adminRead(resource string) http.HandlerFunc {
 				(SELECT count(*) FROM outbox_events WHERE tenant_id=$1 AND project_id=$2 AND status='DEAD'),
 				(SELECT count(*) FROM tool_jobs WHERE tenant_id=$1 AND project_id=$2 AND finished_at IS NULL AND deadline<now())`,
 				c.TenantID, c.ProjectID, time.Now().Add(-s.cfg.NodeOfflineAfter), s.cfg.AgentID).Scan(&applied, &nodes, &active, &blocked, &dead, &expired)
-			response = map[string]any{"version": "1.4", "migrations": applied, "readyNodes": nodes, "activeTemplates": active, "expiredLeases": blocked,
+			response = map[string]any{"version": release.Current, "migrations": applied, "readyNodes": nodes, "activeTemplates": active, "expiredLeases": blocked,
 				"deadWebhooks": dead, "expiredTools": expired, "https": strings.HasPrefix(s.cfg.PublicBaseURL, "https://"), "totp": s.cfg.ConsoleTOTP != "", "checkedAt": time.Now()}
 		case "audit", "alerts":
 			before := int64(0)

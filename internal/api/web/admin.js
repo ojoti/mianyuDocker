@@ -1,6 +1,7 @@
 import { $, badge, copy, cores, empty, esc, icon, memory, option, pair, request, state, time, toast, tool } from "./core.js";
 import { openDialog } from "./forms.js";
 import { table } from "./views.js";
+import { settingsExtras } from "./workspace.js";
 
 const dialog=$("#dialog");
 let records=[], logKey="", cursors=[""], filter="", version=0;
@@ -208,7 +209,7 @@ function logs(data,view){
   const rows=(data.items||[]).map(v=>audit?[
     `<div>${esc(v.action)}<small>${esc(v.type)}</small></div>`,
     `<div>${esc(v.actor)}<small>${esc(v.ip)}</small></div>`,esc(v.resource),v.requestId?copy(v.requestId):"-",time(v.time)
-  ]:[esc(v.code),esc(v.node),esc(v.environment)||"-",
+  ]:[esc(({ORDER_EXPIRING:"订单将在 3 天内到期",TRAFFIC_80:"月流量已用 80% 以上"})[v.code]||v.code),esc(v.node),esc(v.environment)||"-",
     Object.entries(v.channels||{}).map(([k,v])=>`${esc(channelNames[k])} · ${{SENT:"已发送",FAILED:"失败",PENDING:"待发送"}[v]}`).join("<br>")||"仅记录",time(v.time)]);
   return `<section class="admin-list"><form class="toolbar" id="log-search">
     <label class="field search">${icon("search")}<input name="q" type="search" maxlength="128" value="${esc(filter)}" placeholder="${audit?"操作、资源、请求或操作人":"告警、环境或节点"}"></label>
@@ -227,7 +228,10 @@ export async function showAdminPage(){
   if(serial!==version || view!==state.view)return;
   records=result.items||[];
   $("#content").innerHTML=view==="templates"?templates(records):view==="clients"?clients(records):view==="settings"?settings(result):logs(result,view);
-  if(view==="settings")$("#settings-form").onsubmit=saveSettings;
+  if(view==="settings") {
+    $("#settings-form").onsubmit=saveSettings;
+    await settingsExtras();
+  }
   if($("#log-search"))$("#log-search").onsubmit=event=>{
     event.preventDefault();
     filter=new FormData(event.currentTarget).get("q");

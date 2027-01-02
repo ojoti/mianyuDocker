@@ -6,7 +6,7 @@ import (
 	"os/exec"
 	"testing"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/identity"
+	"github.com/ojoti/mianyuDocker/internal/identity"
 )
 
 func TestCommerceBrowser(t *testing.T) {

@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/identity"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
-	"github.com/mianyu-cloud/mianyu-docker/internal/store"
+	"github.com/ojoti/mianyuDocker/internal/identity"
+	"github.com/ojoti/mianyuDocker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/store"
 )
 
 func TestFleet(t *testing.T) {

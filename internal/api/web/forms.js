@@ -63,11 +63,15 @@ function fields(template, env) {
   const allowDisk = !env && state.overview.nodes.some(n=>n.diskQuota && n.status==="READY") && p.maxDiskGiB>0;
   const cpu = r ? r.cpuMilli/1000 : clamp(.5,minCPU,maxCPU);
   const ram = r ? r.memoryMiB : clamp(512,p.minMemoryMiB,p.maxMemoryMiB);
+  const bandwidth=!env && state.overview.nodes.some(n=>n.bandwidth && n.status==="READY");
+  const volume=!env && template.volumePath && state.overview.nodes.some(n=>n.volumeQuota && n.status==="READY");
   return `<h3>${icon("cpu")}资源规格</h3><div class="grid">
     ${number("cpu",`CPU（核）<small>${minCPU} 至 ${maxCPU}</small>`,cpu,minCPU,maxCPU,.1)}
     ${number("ram",`内存（MiB）<small>${p.minMemoryMiB} 至 ${p.maxMemoryMiB}</small>`,ram,p.minMemoryMiB,p.maxMemoryMiB)}
     ${number("pids","进程上限",r?.pids ?? p.defaultPids,64,4096)}
     ${allowDisk?number("disk","临时磁盘（GiB）",0,0,p.maxDiskGiB):""}
+    ${volume?number("volumeGiB","持久卷上限（GiB）",0,0,200):""}
+    ${bandwidth?number("uploadMbps","上行（Mbps）",0,0,1000000)+number("downloadMbps","下行（Mbps）",0,0,1000000):""}
     </div>` + (env ? "" : `
     ${portOptions(template.ports || [])}
     ${template.allowedEnv?.length?`<details><summary>普通环境变量（非密钥）</summary><div class="grid">
@@ -119,6 +123,7 @@ export function configure(templateId, env) {
       env:(template.allowedEnv || []).map((name,i)=>({name,value:data.get(`var${i}`)})).filter(v=>v.value!=="")
     };
     body.portCount=body.ports.filter(p=>p.exposure!=="NONE").length;
+    for (const k of ["uploadMbps","downloadMbps","volumeGiB"]) if(Number(data.get(k)))body[k]=Number(data.get(k));
     for (const k of ["description","clientReferenceId","region","nodeId"]) if (data.get(k)) body[k]=data.get(k);
     if (data.has("webhook")) body.callback={webhookId:hook};
     return {method:"POST",path:projectPath(state.overview.projectId)+"/environments",body};

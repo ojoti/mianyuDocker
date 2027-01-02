@@ -8,7 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 var (
@@ -23,6 +23,8 @@ var (
 )
 
 type Command struct {
+	Copy                                                          *CopyInput
+	commerceResize, commerceReplay                                bool
 	commerceStop, fleetStop                                       bool
 	Order                                                         *OrderInput
 	Ports                                                         []model.Port
@@ -93,7 +95,15 @@ func (db *DB) Submit(ctx context.Context, c Command) (Accepted, error) {
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return a, err
 	}
+	if c.Copy != nil {
+		if err = prepareCopy(ctx, tx, &c); err != nil {
+			return a, err
+		}
+	}
 	a, err = db.enqueue(ctx, tx, c)
+	if err == nil && c.Copy != nil {
+		err = recordCopy(ctx, tx, c, a.EnvironmentID)
+	}
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {

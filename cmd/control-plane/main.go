@@ -7,11 +7,11 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/api"
-	"github.com/mianyu-cloud/mianyu-docker/internal/auth"
-	"github.com/mianyu-cloud/mianyu-docker/internal/config"
-	"github.com/mianyu-cloud/mianyu-docker/internal/scheduler"
-	"github.com/mianyu-cloud/mianyu-docker/internal/store"
+	"github.com/ojoti/mianyuDocker/internal/api"
+	"github.com/ojoti/mianyuDocker/internal/auth"
+	"github.com/ojoti/mianyuDocker/internal/config"
+	"github.com/ojoti/mianyuDocker/internal/scheduler"
+	"github.com/ojoti/mianyuDocker/internal/store"
 )
 
 func main() {

@@ -4,7 +4,8 @@ set +x
 umask 077
 
 usage() {
-  printf '%s\n' 'Usage: bash scripts/ops.sh backup|upgrade|diagnose [--dry-run]' \
+  printf '%s\n' 'Usage: bash scripts/ops.sh backup|upgrade|diagnose|check-update [--dry-run]' \
+    '       bash scripts/ops.sh upgrade-image vX.Y.Z [--dry-run]' \
     '       bash scripts/ops.sh restore|rollback SNAPSHOT --confirm-restore [--dry-run]'
 }
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
@@ -13,7 +14,11 @@ if (($#)); then shift; fi
 source_id=
 case "$action" in
   help|-h|--help) usage; exit 0 ;;
-  diagnose|backup|upgrade) ;;
+  diagnose|backup|upgrade|check-update) ;;
+  upgrade-image)
+    version=${1:-}
+    [[ $version =~ ^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] || fail 'Expected a stable vX.Y.Z tag.'
+    shift ;;
   restore|rollback)
     source_id=${1:-}
     [[ $source_id =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}$ ]] || fail 'A snapshot ID is required.'
@@ -35,6 +40,8 @@ if ((dry)); then
     diagnose) echo 'DRY RUN: validate Compose and inspect service and database health.' ;;
     backup) echo 'DRY RUN: take an online database snapshot.' ;;
     upgrade) echo 'DRY RUN: pin images, stop services, back up, build local source and restart.' ;;
+    check-update) echo 'DRY RUN: query GitHub for the latest stable release.' ;;
+    upgrade-image) echo "DRY RUN: verify and pull stable $version, pin current images, stop, back up and restart." ;;
     restore|rollback) echo "DRY RUN: validate $source_id, stage restore, back up current state, switch database, start services ($action)." ;;
   esac
   exit 0
@@ -44,6 +51,17 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 [[ -f .env && -f docker-compose.yml ]] || fail 'Missing project .env or docker-compose.yml.'
 compose() { docker compose --env-file .env -f docker-compose.yml --profile agent "$@"; }
 compose config --quiet
+if [[ $action == check-update ]]; then
+  compose exec -T control-plane /app/control-plane check-update
+  exit 0
+fi
+if [[ $action == upgrade-image ]]; then
+  check=$(compose exec -T control-plane /app/control-plane check-update)
+  grep -Fxq "Update: $version" <<<"$check" || fail 'Not the latest newer stable version.'
+  export CONTROL_PLANE_IMAGE="ghcr.io/ojoti/mianyudocker/control-plane:$version"
+  export NODE_AGENT_IMAGE="ghcr.io/ojoti/mianyudocker/node-agent:$version"
+  compose pull control-plane node-agent
+fi
 pg=$(compose ps --quiet postgres)
 [[ $pg =~ ^[a-f0-9]{12,64}$ ]] || fail 'Exactly one running PostgreSQL container is required.'
 dbexec() { docker exec "$pg" "$@"; }
@@ -139,11 +157,16 @@ recover() {
 }
 trap recover EXIT
 snapshot
-if [[ $action == upgrade ]]; then
-  compose build control-plane node-agent
+if [[ $action == upgrade || $action == upgrade-image ]]; then
+  if [[ $action == upgrade ]]; then compose build control-plane node-agent; fi
 else
-  # Rename both databases in a single transaction. Active external sessions
-  # block the transaction instead of being forcibly disconnected.
+  # Reject known blockers while the original application can still be restarted.
+  clear=$(dbexec psql -X -v ON_ERROR_STOP=1 -U "$dbuser" -d postgres -Atc \
+    "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname IN ('$dbname','$staging') AND backend_type = 'client backend')
+        AND NOT EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database IN ('$dbname','$staging'))")
+  [[ $clear == t ]] || fail 'Database switch blocked by an open connection or prepared transaction. No database was renamed.'
+  # A connection can still race the rename. Never restart automatically if
+  # the transaction outcome is uncertain.
   restart=0
   dbexec psql -X -v ON_ERROR_STOP=1 -U "$dbuser" -d postgres -c \
     "BEGIN; ALTER DATABASE \"$dbname\" RENAME TO \"$previous\"; ALTER DATABASE \"$staging\" RENAME TO \"$dbname\"; COMMIT;"
@@ -155,4 +178,7 @@ else
 fi
 restart=0
 compose up -d --no-deps --no-build --pull never --force-recreate --wait --wait-timeout 150 control-plane node-agent
+if [[ $action == upgrade || $action == upgrade-image ]]; then
+  compose exec -T control-plane /app/control-plane check-ready
+fi
 printf '%s completed; recovery snapshot: %s\n' "$action" "$stamp"

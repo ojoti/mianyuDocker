@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/auth"
-	"github.com/mianyu-cloud/mianyu-docker/internal/identity"
+	"github.com/ojoti/mianyuDocker/internal/auth"
+	"github.com/ojoti/mianyuDocker/internal/identity"
 	"github.com/pquerna/otp/totp"
 )
 
@@ -20,8 +20,7 @@ var consoleFiles embed.FS
 
 const consoleCookie = "mianyu_console"
 
-// Sessions exist only in this single control-plane process. They cannot be
-// exchanged for API tokens and are invalidated on logout or process restart.
+// Local fallback for isolated HTTP handlers without a database.
 type consoleSessions struct {
 	mu       sync.Mutex
 	active   map[string]time.Time
@@ -92,7 +91,7 @@ func (s *Server) mountConsole(mux *http.ServeMux, api http.Handler) {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		// Windows registry associations can otherwise make module scripts fail with nosniff.
 		switch path.Ext(r.URL.Path) {
 		case ".js":
@@ -139,7 +138,23 @@ func (s *Server) mountConsole(mux *http.ServeMux, api http.Handler) {
 				otp = strings.TrimSpace(input.OTP)
 				valid = valid && totp.Validate(otp, s.cfg.ConsoleTOTP)
 			}
-			id, code := sessions.loginOTP(valid, time.Now(), otp)
+			old, _ := r.Cookie(consoleCookie)
+			var id string
+			var code int
+			if s.store != nil {
+				var oldID string
+				if old != nil {
+					oldID = old.Value
+				}
+				var err error
+				id, code, err = s.sharedLogin(r.Context(), valid, otp, oldID)
+				if err != nil {
+					s.failure(w, r, err)
+					return
+				}
+			} else {
+				id, code = sessions.loginOTP(valid, time.Now(), otp)
+			}
 			if code == 429 {
 				w.Header().Set("Retry-After", "60")
 				writeError(w, r, 429, CodeRateLimited, "too many login attempts", true)
@@ -149,7 +164,7 @@ func (s *Server) mountConsole(mux *http.ServeMux, api http.Handler) {
 				writeError(w, r, 401, CodeUnauthorized, "invalid credentials", false)
 				return
 			}
-			if old, err := r.Cookie(consoleCookie); err == nil {
+			if old != nil && s.store == nil {
 				sessions.check(old.Value, true)
 			}
 			cookie.Value = id
@@ -159,7 +174,19 @@ func (s *Server) mountConsole(mux *http.ServeMux, api http.Handler) {
 		}
 		current, _ := r.Cookie(consoleCookie)
 		logout := r.Method == "POST" && r.URL.Path == "/console/logout"
-		valid := current != nil && sessions.check(current.Value, logout)
+		var valid bool
+		if current != nil {
+			if s.store == nil {
+				valid = sessions.check(current.Value, logout)
+			} else {
+				var err error
+				valid, err = s.sharedCheck(r.Context(), current.Value, logout)
+				if err != nil {
+					s.failure(w, r, err)
+					return
+				}
+			}
+		}
 		if logout {
 			cookie.MaxAge = -1
 			http.SetCookie(w, cookie)
@@ -172,7 +199,14 @@ func (s *Server) mountConsole(mux *http.ServeMux, api http.Handler) {
 		}
 		scopes, _ := auth.AllowedScopes("")
 		claims := auth.Claims{Subject: "console:admin", TenantID: s.cfg.APITenantID, ProjectID: s.cfg.APIProjectID, Scope: strings.Join(scopes, " ")}
+		if project := r.Header.Get("X-Mianyu-Project"); project != "" && project != claims.ProjectID {
+			if s.store == nil || s.store.Pool.QueryRow(r.Context(), `SELECT tenant_id,project_id FROM commerce_partners WHERE project_id=$1`, project).Scan(&claims.TenantID, &claims.ProjectID) != nil {
+				writeError(w, r, 403, CodeForbidden, "unknown project", false)
+				return
+			}
+		}
 		ctx := context.WithValue(r.Context(), ctxAdmin, true)
+		ctx = context.WithValue(ctx, ctxConsoleSession, s.sessionKey(current.Value))
 		browserAPI.ServeHTTP(w, r.WithContext(context.WithValue(ctx, ctxClaims, claims)))
 	})
 }

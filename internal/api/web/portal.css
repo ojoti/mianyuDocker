@@ -1,4 +1,7 @@
-:root{font:14px/1.55 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;color:#1d2d40;background:#f4f7fa;letter-spacing:0}
+:root{--accent:#225fe3;font:14px/1.55 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;color:#1d2d40;background:#f4f7fa;letter-spacing:0}
+:root[data-accent=teal]{--accent:#007765}
+:root[data-accent=rose]{--accent:#b52652}
+:root[data-accent=violet]{--accent:#6341bf}
 *{box-sizing:border-box}
 body,h1,h2,p,dl,dd{margin:0}
 [hidden]{display:none!important}
@@ -6,7 +9,8 @@ body,h1,h2,p,dl,dd{margin:0}
 header{background:white;border-bottom:1px solid #dce3eb}
 header>.wrap,.top,.tools,.row{display:flex;align-items:center;gap:10px;min-width:0}
 header>.wrap{min-height:64px}
-header strong{font-size:18px}
+header strong{font-size:18px;max-width:50%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+header img{object-fit:contain;flex:none}
 .space{flex:1}
 #user{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .top{margin:28px 0 18px}
@@ -14,7 +18,7 @@ main{padding-bottom:40px}
 h1{font-size:23px}
 h2{font-size:17px;overflow-wrap:anywhere}
 button{display:inline-flex;justify-content:center;align-items:center;min-width:36px;height:36px;padding:0 8px;flex:none;gap:7px;font:inherit;border:1px solid #cfd9e4;background:white;color:#3b5473;border-radius:6px;cursor:pointer}
-button:hover{color:#175bd3;border-color:#96b7ee;background:#f3f7ff}
+button:hover{color:var(--accent);border-color:var(--accent);background:color-mix(in srgb,var(--accent) 5%,white)}
 button:focus-visible{outline:3px solid #8bbcff}
 button:disabled{opacity:.55;cursor:wait}
 svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
@@ -26,7 +30,7 @@ svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke
 small,dt,dialog p{display:block;color:#66798e;font-size:13px}
 article{padding:18px 22px;background:white;margin:14px 0;border:1px solid #dde5ee;border-radius:8px}
 .row{flex-wrap:wrap}
-.row>svg{width:21px;height:21px;color:#225fe3}
+.row>svg{width:21px;height:21px;color:var(--accent)}
 .state{color:#4f6682;background:#ebf1f6;padding:3px 9px;border-radius:4px;font-size:13px}
 .running{background:#e4f8f0;color:#08785b}
 .warning{background:#fff0ed;color:#b33130}
@@ -38,10 +42,19 @@ dd small span{white-space:nowrap}
 progress{height:6px;width:100%;accent-color:#00877a}
 .tools{justify-content:flex-end;flex-wrap:wrap}
 .tools button{padding-inline:12px}
-dialog{width:min(400px,92%);border:0;border-radius:8px;color:inherit;padding:24px}
+dialog{width:min(500px,92%);border:0;border-radius:8px;color:inherit;padding:24px;overflow-wrap:anywhere}
 dialog::backdrop{background:#172d4966}
 dialog p{margin:12px 0 22px}
-#confirm{background:#225fe3;color:white;border-color:transparent}
+#confirm{background:var(--accent);color:white;border-color:transparent}
+#detail:not(:empty){margin-bottom:18px}
+#detail .row{padding:10px 0;border-block-start:1px solid #e3e8f0}
+#detail .row button{margin-left:auto}
+#detail figure{margin:16px 0}
+#detail figcaption{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+#detail svg.chart{width:100%;height:60px;background:#f4f7fa;color:#1766cf;border-bottom:1px solid #d1dbe7}
+#detail svg.chart polyline{vector-effect:non-scaling-stroke}
+#detail .row>span{max-width:100%}
+#pager button:disabled{cursor:default}
 @media(max-width:720px){
   #quota:not(:empty),dl{grid-template-columns:repeat(2,minmax(0,1fr))}
   .top{margin:18px 0 12px}

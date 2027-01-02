@@ -53,6 +53,9 @@ type Agent struct {
 	MemoryCapacityMiB  int64
 	DiskCapacityGiB    int64
 	DiskQuotaSupported bool
+	Workers            int
+	BandwidthSupported bool
+	QuotaVolumeDriver  string
 }
 
 func LoadControlPlane() (ControlPlane, error) {
@@ -168,7 +171,14 @@ func LoadAgent() (Agent, error) {
 		MemoryCapacityMiB:  integer("AGENT_MEMORY_MIB", detectMemoryMiB()),
 		DiskCapacityGiB:    integer("AGENT_DISK_GIB", 0),
 		DiskQuotaSupported: boolean("AGENT_DISK_QUOTA_SUPPORTED", false),
+		BandwidthSupported: boolean("AGENT_BANDWIDTH_SUPPORTED", false),
+		QuotaVolumeDriver:  env("AGENT_QUOTA_VOLUME_DRIVER", ""),
 	}
+	workers, err := strconv.Atoi(env("AGENT_WORKERS", "4"))
+	if err != nil || workers < 1 || workers > 32 {
+		return Agent{}, errors.New("AGENT_WORKERS must be between 1 and 32")
+	}
+	a.Workers = workers
 	if !strings.HasPrefix(a.DockerHost, "unix:///") {
 		return Agent{}, errors.New("the agent requires a local Docker Unix socket")
 	}

@@ -10,9 +10,9 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/mianyu-cloud/mianyu-docker/internal/auth"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
-	"github.com/mianyu-cloud/mianyu-docker/internal/store"
+	"github.com/ojoti/mianyuDocker/internal/auth"
+	"github.com/ojoti/mianyuDocker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/store"
 )
 
 func (s *Server) mountCommerce(api, mux *http.ServeMux) {
@@ -22,6 +22,17 @@ func (s *Server) mountCommerce(api, mux *http.ServeMux) {
 	api.HandleFunc("POST "+project+"/orders", s.commerceOrders)
 	api.HandleFunc("GET "+project+"/orders/{orderId}", s.commerceOrders)
 	api.HandleFunc("POST "+project+"/orders/{orderId}/renew", s.commerceOrders)
+	api.HandleFunc("POST "+project+"/orders/{orderId}/adjust", s.adjustOrder)
+	api.HandleFunc("POST "+project+"/orders/batch-renew", s.batchRenew)
+	api.HandleFunc("GET /api/v1/environments/{environmentId}/usage", s.hourlyUsage)
+	for _, pattern := range []string{"GET /api/v1/admin/partners", "POST /api/v1/admin/partners",
+		"PUT /api/v1/admin/partners/{partner}", "POST /api/v1/admin/partners/{partner}/rotate"} {
+		api.HandleFunc(pattern, s.partners)
+	}
+	for _, pattern := range []string{"GET " + project + "/customers", "POST " + project + "/customers",
+		"GET " + project + "/customers/{id}", "PUT " + project + "/customers/{id}", "DELETE " + project + "/customers/{id}"} {
+		api.HandleFunc(pattern, s.partnerCustomers)
+	}
 	api.HandleFunc("POST "+project+"/sso", s.commerceSSO)
 	for _, kind := range []string{"products", "customers"} {
 		base := "/api/v1/admin/" + kind
@@ -72,6 +83,10 @@ func (s *Server) commerceCatalog(w http.ResponseWriter, r *http.Request, kind st
 	if !ok {
 		return
 	}
+	s.serveCatalog(w, r, kind, a)
+}
+
+func (s *Server) serveCatalog(w http.ResponseWriter, r *http.Request, kind string, a auth.Claims) {
 	c := s.commerceCommand(r, a)
 	id := r.PathValue("id")
 	if id != "" && !model.CommerceID(id) {
@@ -131,7 +146,12 @@ func (s *Server) sendOrders(w http.ResponseWriter, r *http.Request, c store.Comm
 	if q.Has("limit") {
 		limit, _ = strconv.Atoi(q.Get("limit"))
 	}
-	items, next, err := s.store.Orders(r.Context(), c, user, orderID, q.Get("cursor"), limit)
+	if q.Get("sort") != "" && q.Get("sort") != "latest" {
+		s.failure(w, r, store.ErrInvalid)
+		return
+	}
+	filter := store.OrderFilter{Query: strings.TrimSpace(q.Get("q")), State: q.Get("state"), Newest: q.Get("sort") == "latest", LiveOnly: portal != nil}
+	items, next, err := s.store.Orders(r.Context(), c, user, orderID, q.Get("cursor"), limit, filter)
 	if err != nil {
 		s.failure(w, r, err)
 		return
@@ -146,8 +166,77 @@ func (s *Server) sendOrders(w http.ResponseWriter, r *http.Request, c store.Comm
 			items[i].NodeID = ""
 		}
 		response["customer"] = portal
+		used, err := s.store.CustomerUsage(r.Context(), *portal)
+		if err != nil {
+			s.failure(w, r, err)
+			return
+		}
+		response["used"] = used
 	}
 	sendJSON(w, 200, response)
+}
+
+func (s *Server) batchRenew(w http.ResponseWriter, r *http.Request) {
+	a, ok := requireScope(w, r, "commerce:write")
+	if !ok {
+		return
+	}
+	var body struct {
+		OrderIDs []string `json:"orderIds"`
+		Days     int      `json:"days"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
+	if readJSON(w, r, &body) != nil {
+		s.failure(w, r, store.ErrInvalid)
+		return
+	}
+	result, err := s.store.RenewBatch(r.Context(), s.commerceCommand(r, a), body.OrderIDs, body.Days)
+	if err != nil {
+		s.failure(w, r, err)
+		return
+	}
+	sendJSON(w, 200, map[string]any{"expiries": result})
+}
+
+func (s *Server) adjustOrder(w http.ResponseWriter, r *http.Request) {
+	a, ok := requireScope(w, r, "commerce:write")
+	if !ok {
+		return
+	}
+	var change store.OrderChange
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if readJSON(w, r, &change) != nil {
+		s.failure(w, r, store.ErrInvalid)
+		return
+	}
+	result, err := s.store.AdjustOrder(r.Context(), s.commerceCommand(r, a), r.PathValue("orderId"), change)
+	if err != nil {
+		s.failure(w, r, err)
+		return
+	}
+	if result.OperationID != "" {
+		w.Header().Set("Operation-Location", "/api/v1/operations/"+result.OperationID)
+		sendJSON(w, 202, result)
+		return
+	}
+	sendJSON(w, 200, result)
+}
+
+func (s *Server) hourlyUsage(w http.ResponseWriter, r *http.Request) {
+	e := s.environment(w, r, "environment:read")
+	if e == nil {
+		return
+	}
+	limit := 24
+	if r.URL.Query().Has("limit") {
+		limit, _ = strconv.Atoi(r.URL.Query().Get("limit"))
+	}
+	items, err := s.store.HourlyUsage(r.Context(), e.TenantID, e.ProjectID, e.ID, limit)
+	if err != nil {
+		s.failure(w, r, err)
+		return
+	}
+	sendJSON(w, 200, map[string]any{"items": items})
 }
 
 func (s *Server) commerceOrders(w http.ResponseWriter, r *http.Request) {

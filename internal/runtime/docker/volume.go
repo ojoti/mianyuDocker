@@ -15,7 +15,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 func runAs(spec model.EnvironmentSpec) (string, error) {
@@ -44,7 +44,32 @@ func volumePathValid(dir string) bool {
 
 func dataVolumeName(id string) string { return resourceName(id) + "-data" }
 
-func (c *Client) checkDataVolume(ctx context.Context, id string) error {
+func (c *Client) checkWorkspace(ctx context.Context, cur containerInspect, id, root string, expectedGiB ...int64) error {
+	if cur.HostConfig.Privileged || cur.HostConfig.NetworkMode == "host" {
+		return errors.New("unsafe container")
+	}
+	found := false
+	for _, m := range cur.Mounts {
+		if m.Type == "bind" || (root != "" && strings.HasPrefix(m.Destination, root+"/")) {
+			return errors.New("unexpected host or nested mount")
+		}
+		if root != "" && m.Destination == root {
+			if found || m.Type != "volume" || m.Name != dataVolumeName(id) {
+				return errors.New("unexpected workspace mount")
+			}
+			found = true
+		}
+	}
+	if root == "" {
+		return nil
+	}
+	if !found || !volumePathValid(root) {
+		return errors.New("invalid volume mount")
+	}
+	return c.checkDataVolume(ctx, id, expectedGiB...)
+}
+
+func (c *Client) checkDataVolume(ctx context.Context, id string, expectedGiB ...int64) error {
 	var v struct {
 		Name    string
 		Labels  map[string]string
@@ -55,22 +80,63 @@ func (c *Client) checkDataVolume(ctx context.Context, id string) error {
 	if err := c.doJSON(ctx, "GET", "/volumes/"+url.PathEscape(name), nil, &v); err != nil {
 		return err
 	}
-	if v.Name != name || v.Driver != "local" || len(v.Options) != 0 || !owns(v.Labels, id) {
+	if v.Name != name || !owns(v.Labels, id) {
 		return errors.New("refusing to access unmanaged volume")
+	}
+	var size int64
+	if s := v.Labels["com.mianyu.volume.gib"]; s != "" {
+		num, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || num < 1 || num > 200 || c.quotaDriver == "" || v.Driver != c.quotaDriver ||
+			len(v.Options) != 1 || v.Options["size"] != strconv.FormatInt(num, 10)+"G" {
+			return errors.New("quota volume driver or size mismatch")
+		}
+		size = num
+	} else if v.Driver != "local" || len(v.Options) != 0 {
+		return errors.New("unexpected volume driver or options")
+	}
+	if len(expectedGiB) > 0 && size != expectedGiB[0] {
+		return errors.New("volume capacity differs from requested size")
 	}
 	return nil
 }
 
-func (c *Client) ensureDataVolume(ctx context.Context, id string) error {
-	if err := c.checkDataVolume(ctx, id); !isNotFound(err) {
+func (c *Client) ensureDataVolume(ctx context.Context, id string, size int64) error {
+	return c.prepareDataVolume(ctx, id, size, false)
+}
+
+func (c *Client) prepareDataVolume(ctx context.Context, id string, size int64, fresh bool) error {
+	if err := c.checkDataVolume(ctx, id, size); !isNotFound(err) {
+		if fresh && err == nil {
+			return errors.New("refusing initial restore over a pre-existing volume")
+		}
 		return err
 	}
-	body := map[string]any{"Name": dataVolumeName(id), "Driver": "local",
-		"Labels": map[string]string{"com.mianyu.managed": "true", "com.mianyu.environment.id": id}}
-	if err := c.doJSON(ctx, "POST", "/volumes/create", body, nil); err != nil {
+	labels := map[string]string{"com.mianyu.managed": "true", "com.mianyu.environment.id": id}
+	body := map[string]any{"Name": dataVolumeName(id), "Driver": "local", "Labels": labels}
+	if size > 0 {
+		if c.quotaDriver == "" || size > 200 {
+			return ErrPolicyUnsupported
+		}
+		labels["com.mianyu.volume.gib"] = strconv.FormatInt(size, 10)
+		body["Driver"] = c.quotaDriver
+		body["DriverOpts"] = map[string]string{"size": strconv.FormatInt(size, 10) + "G"}
+	}
+	if fresh {
+		// Docker can return an existing volume on a concurrent create. Only
+		// populate the volume when the daemon echoes this request's label.
+		const createdBy = "com.mianyu.volume.created-by"
+		labels[createdBy] = rand.Text()
+		var created struct{ Labels map[string]string }
+		if err := c.doJSON(ctx, "POST", "/volumes/create", body, &created); err != nil {
+			return err
+		}
+		if created.Labels[createdBy] != labels[createdBy] {
+			return errors.New("cannot confirm new restore volume")
+		}
+	} else if err := c.doJSON(ctx, "POST", "/volumes/create", body, nil); err != nil {
 		return err
 	}
-	return c.checkDataVolume(ctx, id)
+	return c.checkDataVolume(ctx, id, size)
 }
 
 func (c *Client) DeleteData(ctx context.Context, id string) error {

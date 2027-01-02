@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/mianyu-cloud/mianyu-docker/internal/identity"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/identity"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 // GetQuota 查询项目配额和已用配额（从 resource_reservations WHERE state IN ('HELD','ACTIVE') 聚合）。
@@ -63,8 +63,23 @@ func checkQuota(ctx context.Context, tx pgx.Tx, e *EnvironmentRecord, cpu, memor
 	return nil
 }
 
-func (db *DB) assign(ctx context.Context, tx pgx.Tx, e *EnvironmentRecord, agentID string, offlineAfter time.Duration) error {
+func (db *DB) assign(ctx context.Context, tx pgx.Tx, e *EnvironmentRecord, agentID string, offlineAfter time.Duration, restore bool) error {
 	r := e.Spec.Resources.Limits
+	required := map[string]bool{}
+	if restore {
+		required["restoreOnCreate"] = true
+	}
+	if r.EphemeralDiskGiB > 0 {
+		required["diskQuota"] = true
+	}
+	if e.Spec.VolumeGiB > 0 {
+		required["volumeQuota"] = true
+		// A quota-backed volume consumes the same node and project disk budget.
+		r.EphemeralDiskGiB += e.Spec.VolumeGiB
+	}
+	if e.Spec.UploadMbps > 0 || e.Spec.DownloadMbps > 0 {
+		required["bandwidth"] = true
+	}
 	if len(e.Spec.Region) > 128 || len(e.Spec.NodeID) > 128 {
 		return ErrInvalid
 	}
@@ -83,10 +98,10 @@ func (db *DB) assign(ctx context.Context, tx pgx.Tx, e *EnvironmentRecord, agent
 		AND NOT COALESCE(f.maintenance,false)
 		AND ($3='' OR n.id=$3) AND ($4='' OR f.region=$4)`
 	cutoff := time.Now().Add(-offlineAfter)
-	if r.EphemeralDiskGiB > 0 {
+	if len(required) > 0 {
 		var supported bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1`+candidates+` AND n.capabilities @> '{"diskQuota":true}')`,
-			cutoff, agentID, e.Spec.NodeID, e.Spec.Region).Scan(&supported); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1`+candidates+` AND n.capabilities @> $5::jsonb)`,
+			cutoff, agentID, e.Spec.NodeID, e.Spec.Region, required).Scan(&supported); err != nil {
 			return err
 		}
 		if !supported {
@@ -98,13 +113,13 @@ func (db *DB) assign(ctx context.Context, tx pgx.Tx, e *EnvironmentRecord, agent
 	err := tx.QueryRow(ctx, `SELECT n.id`+candidates+`
 		AND allocatable_cpu_milli-reserved_cpu_milli >= $5 AND allocatable_memory_mib-reserved_memory_mib >= $6
 		AND allocatable_ephemeral_disk_gib-reserved_ephemeral_disk_gib >= $7 AND reserved_environments<allocatable_environments
-		AND ($7=0 OR capabilities @> '{"diskQuota":true}')
+		AND n.capabilities @> $9::jsonb
 		AND (COALESCE(f.port_start,0)=0 OR f.port_end-f.port_start+1 -
 			(SELECT count(*) FROM fleet_port_leases l WHERE l.node_id=n.id)>=$8)
 		ORDER BY greatest((reserved_cpu_milli+$5)::numeric/nullif(allocatable_cpu_milli,0),
 			(reserved_memory_mib+$6)::numeric/nullif(allocatable_memory_mib,0)),reserved_environments,n.id
 		LIMIT 1 FOR UPDATE OF n`, cutoff, agentID, e.Spec.NodeID, e.Spec.Region,
-		r.CPUMilli, r.MemoryMiB, r.EphemeralDiskGiB, ports).Scan(&e.Status.NodeID)
+		r.CPUMilli, r.MemoryMiB, r.EphemeralDiskGiB, ports, required).Scan(&e.Status.NodeID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrCapacity
 	}

@@ -16,9 +16,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 func TestToolContainerSpec(t *testing.T) {
@@ -165,6 +166,65 @@ func TestToolBackup(t *testing.T) {
 	q.Digest = hex.EncodeToString(digest[:])
 	if _, err = client.restore(t.Context(), endpoint, local, "/work", "101:102", q); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestToolColdBackupEvidence(t *testing.T) {
+	const stopped = `{"Status":"exited","Running":false,"StartedAt":"2026-01-01T00:00:00Z"}`
+	const running = `{"Status":"running","Running":true,"StartedAt":"2026-01-01T00:00:00Z"}`
+	const unknown = `{"Status":"exited","Running":false}`
+	const labels = `{"com.mianyu.managed":"true","com.mianyu.environment.id":"env_test"}`
+	raw := sourceArchive(t, "work/file", tar.TypeReg)
+	for _, tc := range []struct {
+		name, before, after, afterID string
+		cold                         bool
+	}{
+		{"stable", stopped, stopped, "one", true},
+		{"running-before", running, stopped, "one", false},
+		{"running-after", stopped, running, "one", false},
+		{"restarted-and-stopped", stopped, strings.Replace(stopped, "00Z", "01Z", 1), "one", false},
+		{"missing-start-history", unknown, unknown, "one", false},
+		{"unknown-state", stopped, strings.Replace(stopped, "exited", "dead", 1), "one", false},
+		{"replaced", stopped, stopped, "two", false},
+		{"missing-after", stopped, "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var archived atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + strings.TrimPrefix(r.URL.Path, "/v1.44") {
+				case "GET /containers/mianyu-env-test/json":
+					id, state := "one", tc.before
+					if archived.Load() {
+						id, state = tc.afterID, tc.after
+						if id == "" {
+							http.NotFound(w, r)
+							return
+						}
+					}
+					fmt.Fprintf(w, `{"Id":%q,"Config":{"Labels":%s},"State":%s,
+						"Mounts":[{"Name":"mianyu-env-test-data","Type":"volume","Destination":"/work"}]}`, id, labels, state)
+				case "GET /volumes/mianyu-env-test-data":
+					fmt.Fprintf(w, `{"Name":"mianyu-env-test-data","Driver":"local","Labels":%s}`, labels)
+				case "GET /containers/one/archive":
+					archived.Store(true)
+					w.Write(raw)
+				default:
+					t.Errorf("unexpected Docker API: %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			c, err := New(server.URL, "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.archiveDir = t.TempDir()
+			q := model.ToolRequest{Kind: "BACKUP", EnvironmentID: "env_test", NodeID: "node", BackupID: "bak_" + strings.Repeat("a", 32)}
+			result, err := c.RunTool(t.Context(), model.AgentTask{NodeID: q.NodeID, EnvironmentID: q.EnvironmentID,
+				Tool: &q, Spec: model.EnvironmentSpec{VolumePath: "/work"}})
+			if err != nil || result == nil || result.Cold != tc.cold || result.BackupID != q.BackupID || result.Digest == "" {
+				t.Fatalf("want cold=%t; got %+v, %v", tc.cold, result, err)
+			}
+		})
 	}
 }
 

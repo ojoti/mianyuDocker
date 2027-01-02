@@ -10,15 +10,22 @@ NO_BUILD=0
 INSTALL_DOCKER=0
 PREPARE_ONLY=0
 SMOKE=0
+CHECK=0
+OFFLINE=0
+VERSION_TAG=
 
 usage() {
   cat <<'EOF'
-Usage: scripts/install.sh [--install-docker] [--prepare-only] [--smoke-test] [--no-build] [--timeout SECONDS]
+Usage: scripts/install.sh [--install-docker] [--prepare-only | --check] [--smoke-test]
+                          [--no-build | --image-version vX.Y.Z | --offline] [--timeout SECONDS]
 
   --install-docker  Install missing Engine/Compose on Ubuntu or Debian (root).
   --prepare-only    Prepare .env without installing software or starting services.
+  --check           Check prerequisites without modifying the installation.
   --smoke-test      Create, check and delete a temporary Nginx environment.
   --no-build        Start existing images without rebuilding them.
+  --image-version   Use both GHCR application images of a specified release.
+  --offline         Verify and load the local offline image archive, never pull.
   --timeout SEC     Health-check timeout (default: 180).
 EOF
 }
@@ -33,6 +40,13 @@ while (($# > 0)); do
     --install-docker) INSTALL_DOCKER=1; shift ;;
     --prepare-only) PREPARE_ONLY=1; shift ;;
     --smoke-test) SMOKE=1; shift ;;
+    --check) CHECK=1; shift ;;
+    --offline) OFFLINE=1; NO_BUILD=1; shift ;;
+    --image-version)
+      [[ $# -ge 2 ]] || die "--image-version needs a release tag"
+      VERSION_TAG=$2
+      NO_BUILD=1
+      shift 2 ;;
     --no-build)
       NO_BUILD=1
       shift
@@ -51,6 +65,17 @@ while (($# > 0)); do
       ;;
   esac
 done
+(( !CHECK || !PREPARE_ONLY )) || die "Choose --check or --prepare-only"
+if ((OFFLINE)); then
+  [[ -z $VERSION_TAG && -f "$ROOT_DIR/offline-images.tar.gz" && -f "$ROOT_DIR/offline-images.sha256" ]] ||
+    die "--offline requires an offline package, not --image-version"
+  VERSION_TAG="v$(tr -d '\r\n' <"$ROOT_DIR/VERSION")"
+fi
+if [[ -n $VERSION_TAG ]]; then
+  [[ $VERSION_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || die "Invalid release tag"
+  [[ -z ${CONTROL_PLANE_IMAGE:-}${NODE_AGENT_IMAGE:-} ]] || die "Clear the image environment overrides first"
+fi
+if ((CHECK || OFFLINE)); then INSTALL_DOCKER=0; fi
 
 install_engine() {
   ((EUID == 0)) || die "Docker missing. Run sudo bash install.sh on Ubuntu/Debian."
@@ -86,15 +111,18 @@ install_engine() {
 
 [[ -f "$ENV_EXAMPLE" ]] || die ".env.example is missing"
 if ((NO_BUILD == 0)); then
-  for path in Dockerfile docker-compose.yml go.mod go.sum cmd/control-plane cmd/node-agent api/openapi.yaml \
+  for path in VERSION LICENSE Dockerfile docker-compose.yml go.mod go.sum cmd/control-plane cmd/node-agent api/openapi.yaml \
     migrations/{001_init,002_seed,003_runtime,004_operations,005_fleet,006_commerce,007_admin,008_tools}.sql \
+    migrations/{010_commerce_services,011_workspace,012_log_requests,013_transfers,014_backup_policy,019_updates}.sql \
+    internal/api/web/{workspace.js,workspace.css,xterm.js,xterm.css,addon-fit.js,highlight.min.js,github-dark.min.css} \
+    internal/api/web/{lucide.txt,xterm-license.txt,addon-fit-license.txt,highlight-license.txt} \
     internal/api/web/{index.html,console.js,console.css,admin.js,admin.css,tools.js,tools.css,fleet.js,fleet.css,commerce.js,portal.html,portal.js,portal.css} scripts/registry.empty.json; do
     [[ -e "$ROOT_DIR/$path" ]] || die "$path is missing"
   done
 fi
 
 if ((PREPARE_ONLY == 0)); then
-  if ! command -v docker >/dev/null || ! docker compose version >/dev/null 2>&1 || ! docker buildx version >/dev/null 2>&1; then
+  if ! command -v docker >/dev/null || ! docker compose version >/dev/null 2>&1 || { ((NO_BUILD == 0)) && ! docker buildx version >/dev/null 2>&1; }; then
     ((INSTALL_DOCKER)) || die "Missing Docker, Compose or Buildx. Run sudo bash install.sh"
     install_engine
   fi
@@ -159,6 +187,49 @@ ensure_secret() {
   fi
 }
 
+preflight() {
+  local api space port project occupied=0
+  api=$(docker version --format '{{.Server.APIVersion}}')
+  [[ $api =~ ^1\.([0-9]+)$ && ${BASH_REMATCH[1]} -ge 43 ]] || die "Docker API 1.43 or later is required."
+  space=$(df -Pk "$ROOT_DIR" | awk 'END {print $4}')
+  [[ $space =~ ^[0-9]+$ && $space -ge 524288 ]] || die "At least 512 MiB free space is required on the project filesystem."
+  if ((SMOKE)); then command -v curl >/dev/null || die "Install curl for the host smoke test."; fi
+  port=${CONTROL_PLANE_PORT:-8080}
+  project=${COMPOSE_PROJECT_NAME:-mianyu-docker}
+  if [[ -f $ENV_FILE ]]; then
+    port=${CONTROL_PLANE_PORT:-$(get_env CONTROL_PLANE_PORT)}
+    project=${COMPOSE_PROJECT_NAME:-$(get_env COMPOSE_PROJECT_NAME)}
+  fi
+  port=${port:-8080}
+  [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || die "Invalid CONTROL_PLANE_PORT"
+  if [[ -r /proc/net/tcp ]]; then
+    if awk -v port="$(printf ':%04X' "$port")" '$4=="0A" && substr($2,length($2)-4)==port { found=1 } END{exit !found}' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+      occupied=1
+    fi
+  fi
+  if ((occupied)); then
+    local cid
+    cid=$(docker ps -q --filter "label=com.docker.compose.project=${project:-mianyu-docker}" \
+      --filter "label=com.docker.compose.service=control-plane")
+    if [[ ! $cid =~ ^[a-f0-9]{12,64}$ ]] || ! docker port "$cid" 8080/tcp | grep -Eq ":$port\$"; then
+      die "TCP port $port is already in use. Set a free CONTROL_PLANE_PORT in .env."
+    fi
+  fi
+  printf 'Preflight: Linux Docker API %s, %s MiB free, TCP port %s.\n' "$api" "$((space / 1024))" "$port"
+  if ((OFFLINE)); then
+    local expected
+    expected=$(tr -d '\r\n' <"$ROOT_DIR/offline-images.sha256")
+    [[ $expected =~ ^[0-9a-f]{64}$ && $(sha256sum "$ROOT_DIR/offline-images.tar.gz" | cut -d' ' -f1) == "$expected" ]] ||
+      die "Offline archive checksum mismatch."
+  fi
+}
+
+if ((PREPARE_ONLY == 0)); then
+  preflight
+  if ((CHECK)); then exit 0; fi
+  if ((OFFLINE)); then docker load --input "$ROOT_DIR/offline-images.tar.gz"; fi
+fi
+
 created_env=0
 if [[ ! -f "$ENV_FILE" ]]; then
   cp "$ENV_EXAMPLE" "$ENV_FILE"
@@ -173,15 +244,19 @@ ensure_secret API_CLIENT_ID 12 cli_
 ensure_secret API_CLIENT_SECRET 32
 ensure_secret CONSOLE_PASSWORD 16
 
-# Append missing v1.4 keys only. Keep existing credentials and local overrides.
+# Append missing keys only. Keep existing credentials and local overrides.
 if ((created_env == 0)); then
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
-    if [[ "$line" =~ ^(CONSOLE_TOTP_SECRET|API_CLIENT_CIDRS|API_CLIENT_RPM|ALERT_[A-Z_]+|MIANYU_[A-Z0-9_]+)= ]]; then
+    if [[ "$line" =~ ^(CONSOLE_TOTP_SECRET|API_CLIENT_CIDRS|API_CLIENT_RPM|AGENT_WORKERS|AGENT_QUOTA_VOLUME_DRIVER|ALERT_[A-Z_]+|MIANYU_[A-Z0-9_]+)= ]]; then
       key="${line%%=*}"
       if ! grep -q "^${key}=" "$ENV_FILE"; then set_env "$key" "${line#*=}"; fi
     fi
   done <"$ENV_EXAMPLE"
+fi
+if [[ -n $VERSION_TAG ]]; then
+  set_env CONTROL_PLANE_IMAGE "ghcr.io/ojoti/mianyudocker/control-plane:$VERSION_TAG"
+  set_env NODE_AGENT_IMAGE "ghcr.io/ojoti/mianyudocker/node-agent:$VERSION_TAG"
 fi
 
 chmod 600 "$ENV_FILE"
@@ -217,6 +292,10 @@ COMPOSE=(docker compose --env-file "$ENV_FILE" --profile agent)
 UP_ARGS=(up -d)
 if ((NO_BUILD == 0)); then
   UP_ARGS+=(--build)
+elif ((OFFLINE)); then
+  UP_ARGS+=(--no-build --pull never)
+elif [[ -n $VERSION_TAG ]]; then
+  UP_ARGS+=(--no-build --pull always)
 else
   UP_ARGS+=(--no-build)
 fi
@@ -253,9 +332,22 @@ wait_for_service() {
 wait_for_service postgres
 wait_for_service control-plane
 wait_for_service node-agent
-"${COMPOSE[@]}" exec -T control-plane /app/control-plane check
+"${COMPOSE[@]}" exec -T control-plane /app/control-plane check-ready
 if ((SMOKE)); then
-  "${COMPOSE[@]}" exec -T control-plane /app/control-plane smoke
+  "${COMPOSE[@]}" exec -T control-plane /app/control-plane smoke-host | (
+    probed=0
+    while IFS= read -r line; do
+      if [[ $line =~ ^MIANYU_HTTP_PROBE\ ([0-9]{1,5})\ (smoke-[a-f0-9]{32})$ ]]; then
+        target="http://127.0.0.1:${BASH_REMATCH[1]}/?probe=${BASH_REMATCH[2]}"
+        if [[ $(curl -q --noproxy '*' --http1.1 --max-time 10 -sS -o /dev/null -w '%{http_code}' "$target") == 200 ]]; then
+          probed=1
+        fi
+      else
+        printf '%s\n' "$line"
+      fi
+    done
+    ((probed)) || die "Host HTTP probe failed"
+  )
 fi
 
 bind_address="$(get_env CONTROL_PLANE_BIND_ADDRESS)"
@@ -270,7 +362,7 @@ public_url="$(get_env PUBLIC_BASE_URL)"
 if [[ "$public_url" == https://* ]]; then base_url="${public_url%/}"; fi
 client_id="$(get_env API_CLIENT_ID)"
 
-printf '\nmianyuDocker v1.4 installation complete.\n'
+printf '\nmianyuDocker installation complete.\n'
 case "$(get_env CONSOLE_ENABLED)" in
   false|False|FALSE|f|F|0) ;;
   *) printf 'Console: %s/\nAdministrator: admin (CONSOLE_PASSWORD in %s)\n' "$base_url" "$ENV_FILE" ;;

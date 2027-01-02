@@ -7,10 +7,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/auth"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
-	"github.com/mianyu-cloud/mianyu-docker/internal/store"
+	"github.com/ojoti/mianyuDocker/internal/auth"
+	"github.com/ojoti/mianyuDocker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/scheduler"
+	"github.com/ojoti/mianyuDocker/internal/store"
 )
+
+func (s *Server) logQueue() scheduler.LogRequests {
+	return scheduler.LogRequests{DB: s.store, Seal: s.sealTool, Open: s.openTool}
+}
 
 func (s *Server) authorizeNode(w http.ResponseWriter, r *http.Request, node string) bool {
 	token, err := auth.BearerToken(r.Header.Get("Authorization"))
@@ -50,7 +55,7 @@ func (s *Server) agents() http.Handler {
 		}
 		w.WriteHeader(204)
 	})
-	for _, path := range []string{"heartbeat", "targets", "samples", "tasks/lease", "tasks/{task}/progress", "tasks/{task}/result"} {
+	for _, path := range []string{"heartbeat", "targets", "samples", "cleanup", "tasks/lease", "tasks/{task}/progress", "tasks/{task}/result"} {
 		mux.HandleFunc("POST /internal/v1/agents/{node}/"+path, func(w http.ResponseWriter, r *http.Request) {
 			node, id := r.PathValue("node"), r.PathValue("task")
 			if !s.authorizeNode(w, r, node) {
@@ -60,6 +65,18 @@ func (s *Server) agents() http.Handler {
 			switch path {
 			case "heartbeat":
 				err = s.store.HeartbeatNode(r.Context(), node, "ONLINE")
+			case "cleanup":
+				var ids []string
+				if readJSON(w, r, &ids) != nil || len(ids) < 1 || len(ids) > 200 {
+					err = store.ErrInvalid
+					break
+				}
+				var targets []model.CleanupTarget
+				targets, err = s.store.CleanupTargets(r.Context(), node, ids, time.Now().Add(-s.cfg.NodeOfflineAfter))
+				if err == nil {
+					sendJSON(w, 200, targets)
+					return
+				}
 			case "targets":
 				var targets []model.FleetTarget
 				targets, err = s.store.FleetTargets(r.Context(), node, time.Now().Add(-s.cfg.NodeOfflineAfter))
@@ -76,12 +93,26 @@ func (s *Server) agents() http.Handler {
 				}
 			case "tasks/lease":
 				var task *model.AgentTask
-				task, err = s.store.LeaseTask(r.Context(), node, time.Now().Add(-s.cfg.NodeOfflineAfter))
-				if err == nil && task == nil {
-					task = s.logs.Lease(node)
-				}
-				if err == nil && task == nil {
-					task, err = s.leaseTool(r.Context(), node)
+				lane := r.URL.Query().Get("lane")
+				switch lane {
+				case "logs":
+					task, err = s.logQueue().Lease(r.Context(), node)
+				case "work", "", "tools-first":
+					if lane == "tools-first" {
+						task, err = s.leaseTool(r.Context(), node)
+					}
+					if err == nil && task == nil {
+						task, err = s.store.LeaseTask(r.Context(), node, time.Now().Add(-s.cfg.NodeOfflineAfter))
+					}
+					// The unqualified endpoint remains compatible with v1.4 agents.
+					if err == nil && task == nil && lane == "" {
+						task, err = s.logQueue().Lease(r.Context(), node)
+					}
+					if err == nil && task == nil && lane != "tools-first" {
+						task, err = s.leaseTool(r.Context(), node)
+					}
+				default:
+					err = store.ErrInvalid
 				}
 				if err == nil && task != nil {
 					sendJSON(w, 200, task)
@@ -101,9 +132,7 @@ func (s *Server) agents() http.Handler {
 					return
 				}
 				if strings.HasPrefix(id, "log_") {
-					if !s.logs.Reply(node, id, result) {
-						err = store.ErrConflict
-					}
+					err = s.logQueue().Reply(r.Context(), node, id, result)
 				} else if strings.HasPrefix(id, "tool_") {
 					err = s.reportTool(r.Context(), node, id, result)
 				} else {
@@ -148,8 +177,8 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
-	result, ok := s.logs.Read(ctx, e.Status.NodeID, e.ID, limit, since)
-	if !ok || !result.Success {
+	result, err := s.logQueue().Read(ctx, e.Status.NodeID, e.ID, limit, since)
+	if err != nil || !result.Success {
 		writeError(w, r, 503, CodeRuntimeUnavailable, "logs temporarily unavailable", true)
 		return
 	}

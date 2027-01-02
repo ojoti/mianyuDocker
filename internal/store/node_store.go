@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 // nodeOfflineThreshold 是节点心跳超时阈值，与 config.NodeOfflineAfter 默认值一致。

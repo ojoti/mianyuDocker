@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/mianyu-cloud/mianyu-docker/internal/identity"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/identity"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 func accessDigest(value string) []byte {
@@ -47,6 +47,10 @@ type PortalUser struct {
 	ID      string      `json:"userId"`
 	Name    string      `json:"name"`
 	Quota   model.Quota `json:"quota"`
+}
+
+func (db *DB) CustomerUsage(ctx context.Context, u PortalUser) (model.Quota, error) {
+	return readCustomerUsage(db.Pool.QueryRow(ctx, customerUsageQuery, u.Tenant, u.Project, u.ID, ""))
 }
 
 const accessLookup = `SELECT u.tenant_id,u.project_id,u.id,u.name,u.quota FROM commerce_access a
@@ -94,6 +98,20 @@ func (db *DB) PortalSession(ctx context.Context, session, envID string) (PortalU
 		WHERE (o.tenant_id,o.project_id,o.customer_id)=(u.tenant_id,u.project_id,u.id) AND o.environment_id=$3))`,
 		accessDigest(session), false, envID).Scan(&u.Tenant, &u.Project, &u.ID, &u.Name, &u.Quota)
 	return u, err
+}
+
+func (db *DB) TakePortalMutation(ctx context.Context, u PortalUser) (bool, error) {
+	// Upsert serializes competing replicas. A delayed request from the previous
+	// minute must not reset the counter after the window has advanced.
+	tag, err := db.Pool.Exec(ctx, `INSERT INTO commerce_portal_limits AS lim
+		(tenant_id,project_id,customer_id,minute_start,request_count)
+		VALUES($1,$2,$3,date_trunc('minute',statement_timestamp()),1)
+		ON CONFLICT (tenant_id,project_id,customer_id) DO UPDATE SET
+			minute_start=excluded.minute_start,
+			request_count=CASE WHEN excluded.minute_start>lim.minute_start THEN 1 ELSE lim.request_count+1 END
+		WHERE excluded.minute_start>lim.minute_start OR
+			(excluded.minute_start=lim.minute_start AND lim.request_count<30)`, u.Tenant, u.Project, u.ID)
+	return tag.RowsAffected() == 1, err
 }
 
 func (db *DB) LogoutPortal(ctx context.Context, session string) error {

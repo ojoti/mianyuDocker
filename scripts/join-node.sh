@@ -4,7 +4,7 @@ set +x
 umask 077
 
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-[[ $# -eq 3 ]] || fail "Usage: sudo bash scripts/join-node.sh https://control.example.com node-id public-host"
+[[ $# -eq 3 || $# -eq 4 ]] || fail "Usage: sudo bash scripts/join-node.sh https://control.example.com node-id public-host [vX.Y.Z]"
 [[ $(uname -s) == Linux && $EUID == 0 ]] || fail "Run as root on the dedicated Linux worker."
 url=${1%/}
 id=$2
@@ -31,7 +31,12 @@ gid=$(stat -c '%g' "$socket")
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 terminal=${MIANYU_TERMINAL_ENABLED:-false}
 [[ $terminal == true || $terminal == false ]] || fail "MIANYU_TERMINAL_ENABLED must be true or false."
-options=(-e "MIANYU_TERMINAL_ENABLED=$terminal")
+disk=${AGENT_DISK_GIB:-20}
+disk_quota=${AGENT_DISK_QUOTA_SUPPORTED:-false}
+[[ $disk =~ ^[0-9]{1,9}$ && ( $disk_quota == true || $disk_quota == false ) ]] || fail "Invalid disk capacity or quota switch."
+options=(-e "MIANYU_TERMINAL_ENABLED=$terminal" -e "AGENT_WORKERS=${AGENT_WORKERS:-4}" \
+  -e "AGENT_DISK_GIB=$disk" -e "AGENT_DISK_QUOTA_SUPPORTED=$disk_quota" \
+  -e "AGENT_QUOTA_VOLUME_DRIVER=${AGENT_QUOTA_VOLUME_DRIVER:-}" -e "MIANYU_BACKUP_LIMIT_GIB=${MIANYU_BACKUP_LIMIT_GIB:-1}")
 if [[ -n ${MIANYU_REGISTRY_CONFIG:-} ]]; then
   [[ $MIANYU_REGISTRY_CONFIG == /* && -f $MIANYU_REGISTRY_CONFIG ]] || fail "Expected an absolute registry configuration file."
   registry=$(realpath -e -- "$MIANYU_REGISTRY_CONFIG")
@@ -45,8 +50,14 @@ if [[ -n ${MIANYU_S3_ENDPOINT:-}${MIANYU_S3_BUCKET:-}${MIANYU_S3_REGION:-}${MIAN
   # Pass variable names only, never S3 credential values on the command line.
   options+=(-e MIANYU_S3_ENDPOINT -e MIANYU_S3_BUCKET -e MIANYU_S3_REGION -e MIANYU_S3_ACCESS_KEY -e MIANYU_S3_SECRET_KEY)
 fi
-image=mianyu/node-agent:local
-engine build --target node-agent -f "$root/Dockerfile" -t "$image" "$root"
+if [[ $# == 4 ]]; then
+  [[ $4 =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || fail "Expected a versioned image tag."
+  image="ghcr.io/ojoti/mianyudocker/node-agent:$4"
+  engine pull "$image"
+else
+  image=mianyu/node-agent:local
+  engine build --target node-agent -f "$root/Dockerfile" -t "$image" "$root"
+fi
 
 # Keep the token out of command lines, shell history and the build context.
 IFS= read -r -s -p 'Node token: ' token

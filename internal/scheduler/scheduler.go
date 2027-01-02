@@ -5,8 +5,8 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/config"
-	"github.com/mianyu-cloud/mianyu-docker/internal/store"
+	"github.com/ojoti/mianyuDocker/internal/config"
+	"github.com/ojoti/mianyuDocker/internal/store"
 )
 
 func Run(ctx context.Context, db *store.DB, cfg config.ControlPlane, logger *slog.Logger) {
@@ -14,6 +14,7 @@ func Run(ctx context.Context, db *store.DB, cfg config.ControlPlane, logger *slo
 	defer ticker.Stop()
 	cleanup := time.NewTicker(15 * time.Minute)
 	defer cleanup.Stop()
+	var failoverCursor string
 	for {
 		select {
 		case <-ctx.Done():
@@ -25,6 +26,12 @@ func Run(ctx context.Context, db *store.DB, cfg config.ControlPlane, logger *slo
 		case <-ticker.C:
 			if err := db.Reconcile(ctx, cfg.NodeOfflineAfter, cfg.AllowPublicPorts); err != nil && ctx.Err() == nil {
 				logger.Error("reconcile environments", "error", err)
+				continue
+			}
+			var err error
+			failoverCursor, err = db.ReassignPendingCreates(ctx, cfg.AgentID, cfg.NodeOfflineAfter, cfg.AllowPublicPorts, failoverCursor)
+			if err != nil && ctx.Err() == nil {
+				logger.Error("reassign pending creates", "error", err)
 			}
 		}
 	}

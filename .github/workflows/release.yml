@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/test.yml
+
+  storage:
+    needs: verify
+    if: ${{ !contains(github.ref_name, '-rc.') }}
+    uses: ./.github/workflows/storage.yml
+
+  build:
+    needs: [verify, storage]
+    if: >-
+      !cancelled() && github.repository == 'ojoti/mianyuDocker' &&
+      needs.verify.result == 'success' &&
+      (needs.storage.result == 'success' ||
+       (contains(github.ref_name, '-rc.') && needs.storage.result == 'skipped'))
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Push architecture-specific images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for target in control-plane node-agent; do
+            image="ghcr.io/${GITHUB_REPOSITORY,,}/$target:$GITHUB_REF_NAME-$TARGET_ARCH"
+            docker build --target "$target" --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "org.opencontainers.image.licenses=Apache-2.0" \
+              --label "org.opencontainers.image.version=$GITHUB_REF_NAME" -t "$image" .
+            docker push "$image"
+          done
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish image manifests, sources, offline bundle, license and hashes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          test "$GITHUB_REPOSITORY" = "ojoti/mianyuDocker"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          mkdir -p dist
+          for target in control-plane node-agent; do
+            image="ghcr.io/${GITHUB_REPOSITORY,,}/$target:$GITHUB_REF_NAME"
+            docker buildx imagetools create -t "$image" "$image-amd64" "$image-arm64"
+            digest=$(docker buildx imagetools inspect "$image" | awk '$1=="Digest:" {print $2}')
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf '%s@%s\n' "${image%:*}" "$digest" >> "dist/mianyuDocker-$GITHUB_REF_NAME.images"
+          done
+          bash scripts/package.sh --source
+          bash scripts/package.sh --offline
+          (cd dist && sha256sum --check *.sha256)
+          flags=()
+          if [[ $GITHUB_REF_NAME == *-rc.* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${flags[@]}" \
+            --title "mianyuDocker $GITHUB_REF_NAME" LICENSE scripts/bootstrap.sh scripts/join-node.sh dist/*

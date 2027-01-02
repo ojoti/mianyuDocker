@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 type fleetSampler interface {

@@ -10,20 +10,34 @@ import (
 )
 
 const ToolFileLimit = 2 << 20
+const MaxArchiveSize = 64 << 30
+
+type TerminalFrame struct {
+	Data  []byte `json:"data,omitempty"`
+	Cols  int    `json:"cols,omitempty"`
+	Rows  int    `json:"rows,omitempty"`
+	Close bool   `json:"close,omitempty"`
+}
+
+type TerminalExchange struct {
+	TerminalFrame
+	Lease string `json:"lease,omitempty"`
+}
 
 // A job describes one platform action, never a Docker method or socket path.
 type ToolRequest struct {
-	Kind          string `json:"kind"`
-	NodeID        string `json:"nodeId,omitempty"`
-	EnvironmentID string `json:"environmentId,omitempty"`
-	Image         string `json:"image,omitempty"`
-	Path          string `json:"path,omitempty"`
-	Data          []byte `json:"data,omitempty"`
-	Mode          string `json:"mode,omitempty"`
-	Command       string `json:"command,omitempty"`
-	BackupID      string `json:"backupId,omitempty"`
-	Digest        string `json:"digest,omitempty"`
-	Remote        bool   `json:"remote,omitempty"`
+	Kind                string `json:"kind"`
+	NodeID              string `json:"nodeId,omitempty"`
+	EnvironmentID       string `json:"environmentId,omitempty"`
+	SourceEnvironmentID string `json:"sourceEnvironmentId,omitempty"`
+	Image               string `json:"image,omitempty"`
+	Path                string `json:"path,omitempty"`
+	Data                []byte `json:"data,omitempty"`
+	Mode                string `json:"mode,omitempty"`
+	Command             string `json:"command,omitempty"`
+	BackupID            string `json:"backupId,omitempty"`
+	Digest              string `json:"digest,omitempty"`
+	Remote              bool   `json:"remote,omitempty"`
 }
 
 type ToolFile struct {
@@ -49,6 +63,7 @@ type ToolResult struct {
 	BackupID string      `json:"backupId,omitempty"`
 	Size     int64       `json:"size,omitempty"`
 	Digest   string      `json:"digest,omitempty"`
+	Cold     bool        `json:"cold,omitempty"`
 }
 
 var (
@@ -68,13 +83,17 @@ func ToolPathValid(p string) bool {
 }
 
 func (q ToolRequest) Validate() error {
+	if q.SourceEnvironmentID != "" && (q.Kind != "RESTORE" || !ToolPathValid(q.SourceEnvironmentID) ||
+		!strings.HasPrefix(q.SourceEnvironmentID, "env_") || strings.Contains(q.SourceEnvironmentID, "/") || len(q.SourceEnvironmentID) > 128) {
+		return errors.New("invalid archive source")
+	}
 	if len(q.NodeID) > 128 || len(q.EnvironmentID) > 128 || len(q.Data) > ToolFileLimit || len(q.Command) > 4096 ||
 		strings.ContainsRune(q.Command+q.NodeID+q.EnvironmentID, 0) || (q.Path != "" && !ToolPathValid(q.Path)) ||
 		(len(q.Data) > 0 && q.Kind != "WRITE" && q.Kind != "UNZIP") || (q.Mode != "" && q.Kind != "CHMOD") ||
 		(q.Command != "" && q.Kind != "TERMINAL") ||
 		(q.Image != "" && q.Kind != "IMAGE_PULL" && q.Kind != "IMAGE_REMOVE") ||
-		((q.BackupID != "" || q.Remote || q.Digest != "") && q.Kind != "BACKUP" && q.Kind != "RESTORE" && q.Kind != "DROP_BACKUP") ||
-		(q.Path != "" && q.Kind != "READ" && q.Kind != "WRITE" && q.Kind != "FILES" && q.Kind != "UNZIP" && q.Kind != "CHMOD") {
+		((q.BackupID != "" || q.Remote || q.Digest != "") && q.Kind != "BACKUP" && q.Kind != "RESTORE" && q.Kind != "DROP_BACKUP" && q.Kind != "VERIFY_BACKUP") ||
+		(q.Path != "" && q.Kind != "READ" && q.Kind != "WRITE" && q.Kind != "FILES" && q.Kind != "ZIP" && q.Kind != "UNZIP" && q.Kind != "CHMOD") {
 		return errors.New("invalid tool input")
 	}
 	switch q.Kind {
@@ -82,7 +101,7 @@ func (q ToolRequest) Validate() error {
 		if q.NodeID != "" && q.EnvironmentID == "" && (q.Kind == "IMAGE_LIST" || ToolImageValid(q.Image)) {
 			return nil
 		}
-	case "FILES", "READ", "WRITE", "UNZIP", "CHMOD", "TERMINAL", "BACKUP", "RESTORE", "DROP_BACKUP":
+	case "FILES", "READ", "WRITE", "ZIP", "UNZIP", "CHMOD", "TERMINAL", "PTY", "BACKUP", "RESTORE", "DROP_BACKUP", "VERIFY_BACKUP":
 		if q.EnvironmentID == "" {
 			break
 		}
@@ -103,7 +122,7 @@ func (q ToolRequest) Validate() error {
 			if strings.TrimSpace(q.Command) == "" {
 				return errors.New("command required")
 			}
-		case "BACKUP", "RESTORE", "DROP_BACKUP":
+		case "BACKUP", "RESTORE", "DROP_BACKUP", "VERIFY_BACKUP":
 			if !backupPattern.MatchString(q.BackupID) {
 				return errors.New("invalid backup identifier")
 			}
@@ -111,4 +130,11 @@ func (q ToolRequest) Validate() error {
 		return nil
 	}
 	return errors.New("invalid tool or target")
+}
+
+func (q ToolRequest) ArchiveEnvironment() string {
+	if q.Kind == "RESTORE" && q.SourceEnvironmentID != "" {
+		return q.SourceEnvironmentID
+	}
+	return q.EnvironmentID
 }

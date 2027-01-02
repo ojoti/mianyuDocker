@@ -1,8 +1,8 @@
-# v1.4 多节点、调度与运行监控
+# 多节点、调度与运行监控
 
 ## 接入节点
 
-控制面与数据库仍是单实例。每台专用 Linux 工作节点运行一个 Agent，通过 HTTPS 主动访问控制面。无需向网络开放 Docker API。宿主机 Docker socket 等同于主机管理权限，请仅使用受信任的 Agent 镜像及独立工作主机。
+每台专用 Linux 工作节点运行一个 Agent，通过 HTTPS 主动访问控制面。无需向网络开放 Docker API。宿主机 Docker socket 等同于主机管理权限，请仅使用受信任的 Agent 镜像及独立工作主机。多副本控制面与节点的升级顺序见[节点运行与故障恢复](runtime-v2.md)。
 
 1. 在控制台「节点与配额」选择「接入节点」，填写唯一 ID、区域、分组、线路和容量策略。ID 由 1 至 63 个小写字母、数字、`-`、`_` 构成，首字符须为字母或数字。登记后立即记录一次性显示的 `node_` 凭证。未完成注册前状态为「未注册」。
 2. 在工作节点安装 Docker Engine 及 Docker CLI，准备同版本完整源码，确保能验证控制面的 HTTPS 证书。反向代理需要将 `/internal/v1/agents/` 转发至控制面并保留 `Authorization`。建议只允许工作节点网段访问该路径。
@@ -18,7 +18,7 @@ sudo bash scripts/join-node.sh https://control.example.com east-1 worker.example
 sudo AGENT_CPU_MILLI=4000 AGENT_MEMORY_MIB=8192 bash scripts/join-node.sh https://control.example.com east-1 worker.example.com
 ```
 
-脚本仅在 Linux 本地 Docker socket 上构建和启动 Agent，拒绝覆盖已有 Agent。凭证通过临时 `0600` 环境文件传入后删除，不进入命令行。Docker 管理员仍能读取容器环境变量。远程凭证在控制面只保留摘要，本机节点始终使用安装时的 `AGENT_ID` 和 `AGENT_TOKEN`。
+脚本使用 Linux 本地 Docker socket，默认从源码构建；可在最后追加已发布且与控制面匹配的版本标签（例如 `v2.0.0-rc.2`），改从 GHCR 拉取镜像。脚本拒绝覆盖已有 Agent。凭证通过临时 `0600` 环境文件传入后删除，不进入命令行。Docker 管理员仍能读取容器环境变量。远程凭证在控制面只保留摘要，本机节点始终使用安装时的 `AGENT_ID` 和 `AGENT_TOKEN`。
 
 4. 等待控制台显示「节点在线」。启动 Agent 容器不等于注册成功。可在工作节点执行 `sudo docker logs --tail 40 mianyu-node-agent` 查看注册状态，检查 DNS、证书、代理和节点 ID。
 
@@ -30,12 +30,26 @@ sudo AGENT_CPU_MILLI=4000 AGENT_MEMORY_MIB=8192 bash scripts/join-node.sh https:
 
 | 变量 | 作用 |
 | --- | --- |
+| `AGENT_WORKERS` | 并发任务数，默认 `4`，范围 1 至 32。同一环境的操作串行执行，日志单独读取。 |
+| `AGENT_DISK_GIB` | 接入脚本默认 `20`，为容器可写层和配额卷合计可预占的容量，按实际主机资源设置。 |
+| `AGENT_DISK_QUOTA_SUPPORTED` | 默认 `false`。仅在 Docker 存储驱动已验证支持可写层限额时启用。 |
+| `AGENT_QUOTA_VOLUME_DRIVER` | 默认空，填写已验证能执行 `size=<整数>G` 硬配额的 Docker 卷插件名。 |
+| `MIANYU_BACKUP_LIMIT_GIB` | 单个归档上限，1 至 64 GiB，默认 `1`。应预留本地临时空间；下调后超出限制的旧备份无法校验或恢复。 |
 | `MIANYU_TERMINAL_ENABLED` | 默认 `false`；明确设置 `true` 才允许该节点的受控终端操作。 |
 | `MIANYU_REGISTRY_CONFIG` | 项目目录外的专用 Docker `auths` JSON 文件绝对路径，以只读方式挂入 `/etc/mianyu/registry.json`。需允许容器 UID 65532 读取，仅放入本节点所需仓库的最小权限凭据。 |
 | `MIANYU_S3_BUCKET`、`MIANYU_S3_REGION`、`MIANYU_S3_ACCESS_KEY`、`MIANYU_S3_SECRET_KEY` | 启用 S3 备份时必须成组提供；为该节点配置独立、限定存储桶及前缀的凭据。 |
 | `MIANYU_S3_ENDPOINT` | 可选自定义 HTTPS S3 端点，不含凭据、查询参数或片段。 |
 
 示例：在已有受信任的专用仓库配置时，执行 `sudo MIANYU_REGISTRY_CONFIG=/etc/mianyu/registry.json bash scripts/join-node.sh https://control.example.com east-1 worker.example.com`。S3 凭证由 Docker CLI 按环境变量名传递，不出现在启动命令参数中；Docker 管理员仍可访问容器环境。
+
+配置并发和持久卷时，将示例中的 `quota-plugin` 替换为该主机上实际启用的驱动名：
+
+```bash
+sudo AGENT_WORKERS=6 AGENT_DISK_GIB=200 AGENT_QUOTA_VOLUME_DRIVER=quota-plugin \
+  bash scripts/join-node.sh https://control.example.com east-1 worker.example.com
+```
+
+带宽整形仅供直接运行在 Linux 主机网络命名空间内的 Agent 使用；接入脚本不增加网络管理权限。启用前请阅读[带宽和卷驱动要求](runtime-v2.md)。
 
 ### 维护与轮换
 

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/auth"
+	"github.com/ojoti/mianyuDocker/internal/auth"
 )
 
 // tokenResponse is the standard OAuth 2.0 client-credentials token response.
@@ -69,7 +69,7 @@ func (h *Server) issueToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	token, _, err := h.tokenService.Issue(clientID, h.cfg.APITenantID, h.cfg.APIProjectID, scopes, now)
+	token, _, err := h.tokenService.Issue(clientID, policy.TenantID, policy.ProjectID, scopes, now)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, CodeRuntimeUnavailable, "failed to issue token", false)
 		return

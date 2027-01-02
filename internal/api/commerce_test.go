@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/identity"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
-	"github.com/mianyu-cloud/mianyu-docker/internal/store"
+	"github.com/ojoti/mianyuDocker/internal/identity"
+	"github.com/ojoti/mianyuDocker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/store"
 )
 
 const sampleCustomer = `{"userId":"alex","name":"Alex","enabled":true,"quota":{"cpuMilli":1000,"environments":1}}`
@@ -219,6 +219,15 @@ func TestCommercePostgres(t *testing.T) {
 		return cookie
 	}
 	alex, sam := getSession("alex"), getSession("sam")
+	check(portal("GET", "brand", "", nil), 401, nil)
+	if _, err := db.Pool.Exec(t.Context(), `INSERT INTO project_brand(project_id,accent,logo) VALUES ('prj_demo','rose','')`); err != nil {
+		t.Fatal(err)
+	}
+	var customerBrand branding
+	check(portal("GET", "brand?projectId=other", "", alex), 200, &customerBrand)
+	if customerBrand.Accent != "rose" {
+		t.Fatal("wrong portal brand")
+	}
 	read := portal("GET", "orders?userId=sam", "", alex)
 	check(read, 200, nil)
 	if !strings.Contains(read.Body.String(), o.EnvironmentID) || strings.Contains(read.Body.String(), `"nodeId"`) || strings.Contains(read.Body.String(), `"spec"`) {
@@ -230,6 +239,15 @@ func TestCommercePostgres(t *testing.T) {
 		t.Fatal("cross-customer read")
 	}
 	action := "environments/" + o.EnvironmentID + "/actions/"
+	for _, path := range []string{"metrics", "backups"} {
+		check(portal("GET", "environments/"+o.EnvironmentID+"/"+path, "", sam), 403, nil)
+		check(portal("GET", "environments/"+o.EnvironmentID+"/"+path, "", alex), 200, nil)
+	}
+	check(portal("POST", action+"reinstall", "", sam), 403, nil)
+	check(portal("POST", action+"reinstall", "", alex), 428, nil)
+	check(portal("POST", action+"restore", `{"sourceEnvironmentId":"foreign","backupId":"unknown"}`, alex), 400, nil)
+	check(portal("POST", action+"backup", "", sam), 403, nil)
+	check(portal("POST", action+"backup", "", alex), 409, nil)
 	check(portal("POST", action+"stop", "", sam), 403, nil)
 	check(portal("POST", action+"delete", "", alex), 403, nil)
 	check(browserRequest(h, "GET", "/console/api/v1/admin/customers", "", alex, ""), 401, nil)

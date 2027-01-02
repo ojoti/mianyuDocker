@@ -28,10 +28,16 @@
     <p id="notice" role="status">正在验证登录状态…</p>
     <div id="quota"></div>
     <div id="orders"></div>
+    <div id="pager" class="tools" hidden>
+      <button id="prev" aria-label="上一页" title="上一页"><svg aria-hidden="true"><use href="/portal/icons.svg#chevron-left"/></svg></button>
+      <span id="current"></span>
+      <button id="next" aria-label="下一页" title="下一页"><svg aria-hidden="true"><use href="/portal/icons.svg#chevron-right"/></svg></button>
+    </div>
   </main>
   <dialog aria-labelledby="prompt">
     <h2 id="prompt"></h2>
     <p id="impact"></p>
+    <div id="detail"></div>
     <div class="tools"><button id="cancel">取消</button><button id="confirm">确认</button></div>
   </dialog>
 </body>

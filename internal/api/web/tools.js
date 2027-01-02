@@ -1,4 +1,4 @@
-import { $, badge, empty, esc, icon, option, request, state, time, tool, uid } from "./core.js";
+import { $, badge, empty, envPath, esc, icon, option, request, state, time, tool, uid } from "./core.js";
 import { openDialog } from "./forms.js";
 
 const sizes = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -16,7 +16,7 @@ const errors = {
   CAPABILITY_UNSUPPORTED:"当前节点不支持此操作"
 };
 const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
-async function job(body, current) {
+export async function job(body, current) {
   const session = state.session;
   const {id} = await request("/admin/tools",{method:"POST",body,key:uid()});
   const start = Date.now();
@@ -34,6 +34,9 @@ async function job(body, current) {
 
 let selectedNode = "";
 const imageCache = new Map();
+function clearImages(){imageCache.clear();selectedNode=""}
+window.addEventListener("signed-out",clearImages);
+window.addEventListener("switch-project",clearImages);
 function imageTable(panel,list) {
   const term = $("#image-filter",panel).value.toLowerCase();
   const entries = list.filter(v => [v.ref,v.id].some(s=>s.toLowerCase().includes(term)));
@@ -117,7 +120,7 @@ const active = panel => panel?.isConnected && $("#dialog").open;
 const envURL = env => `/admin/environments/${encodeURIComponent(env.id)}`;
 function openPanel(env,tab) {
   const tabs = [];
-  if (env.status.phase==="RUNNING") tabs.push(["files","文件","folder"],["terminal","终端","terminal"]);
+  if (env.status.phase==="RUNNING") tabs.push(["files","文件","folder"],["terminal","终端","terminal"],["pty","交互终端","square-terminal"]);
   if (env.spec.volumePath) tabs.push(["backups","备份","database"]);
   if (!tabs.length) throw new Error("当前状态无法使用环境工具");
   if (!tabs.some(([name])=>name===tab)) tab = tabs[0][0];
@@ -127,6 +130,7 @@ function openPanel(env,tab) {
     <div class="tool-status" role="status"></div></div>`);
   const panel = $("#environment-tools");
   if (tab==="terminal") terminal(panel,env);
+  else if(tab==="pty") return interactive(panel,env);
   else return busy(panel,()=>tab==="files" ? files(panel,env,"") : backups(panel,env));
 }
 
@@ -175,6 +179,77 @@ function encode(data) {
   return btoa(binary);
 }
 
+function script(name) {
+  return new Promise((resolve,reject)=>{
+    const el=document.createElement("script");
+    el.src="/assets/"+name;
+    el.onload=resolve;
+    el.onerror=()=>reject(new Error("静态资源无法载入"));
+    document.head.append(el);
+  });
+}
+
+async function interactive(panel,env) {
+  const area=$("fieldset",panel),status=$(".tool-status",panel);
+  area.innerHTML=`<div class="terminal-screen"></div><div class="tool-line">
+    <small>${esc(env.spec.runAs||"101:101")} · ${esc(env.spec.volumePath||"/tmp")}</small>
+    <div class="spacer"></div><button id="tty-close">${icon("square")}断开连接</button></div>`;
+  status.textContent="正在连接…";
+  let term,observer,path,ended=false;
+  const session=state.session;
+  const live=()=>active(panel)&&state.session===session&&!ended;
+  try {
+    if(!window.Terminal) await script("xterm.js");
+    if(!window.FitAddon) await script("addon-fit.js");
+    if(!live())return;
+    const screen=$(".terminal-screen",panel);
+    term=new window.Terminal({fontSize:14,scrollback:1000,cursorBlink:true,theme:{background:"#101820"},allowProposedApi:false});
+    const fit=new window.FitAddon.FitAddon();
+    term.loadAddon(fit);
+    term.open(screen);
+    fit.fit();
+    term.focus();
+    const {id}=await request("/admin/tools",{method:"POST",body:{kind:"PTY",environmentId:env.id},key:uid()});
+    path=`/admin/terminal/${encodeURIComponent(id)}`;
+    const size=()=>({cols:Math.max(10,Math.min(term.cols,400)),rows:Math.max(2,Math.min(term.rows,160))});
+    let resize=size(),buffer="",ticks=0;
+    $("#tty-close",panel).onclick=()=>{ended=true};
+    term.onData(data=>{if(buffer.length+data.length<32768)buffer+=data;else status.textContent="输入过长，请分段粘贴"});
+    term.onResize(()=>{resize=size()});
+    observer=new ResizeObserver(()=>{if(live())fit.fit()});
+    observer.observe(screen);
+    while(live()){
+      const body={...resize};
+      resize=null;
+      if(buffer){
+        body.data=encode(new TextEncoder().encode(buffer.slice(0,4096)));
+        buffer=buffer.slice(4096);
+      }
+      const frame=await request(path,{method:"POST",body});
+      if(!live())break;
+      if(frame.data) {
+        term.write(Uint8Array.from(atob(frame.data),c=>c.charCodeAt(0)));
+        status.textContent="已连接";
+      }
+      if(frame.close){
+        const result=await request(`/admin/tools/${id}`);
+        if(result.status==="FAILED")throw new Error(errors[result.errorCode]||"节点无法建立终端");
+        break;
+      }
+      if(++ticks>20000)break;
+      await wait(frame.data?12:100);
+    }
+    status.textContent="连接已关闭";
+  } catch(e) {status.textContent=e.message}
+  finally{
+    ended=true;
+    observer?.disconnect();
+    term?.dispose();
+    if(path && session===state.session)request(path,{method:"POST",body:{close:true}}).catch(()=>{});
+    if(active(panel))area.innerHTML=`<button data-action="tool-tab" data-value="pty">${icon("refresh-cw")}重新连接</button>`;
+  }
+}
+
 async function files(panel,env,dir) {
   const result = await run(panel,"FILES",{path:dir});
   if (!result) return;
@@ -193,21 +268,32 @@ async function files(panel,env,dir) {
     <strong>${esc(env.spec.volumePath || "/tmp")}/${esc(dir)}</strong>
     <div class="spacer"></div>${tool("tool-dir","refresh-cw","刷新",dir)}</div>
     <div class="tool-line"><button data-action="tool-new">${icon("plus")}新建文件</button>
-    <button data-action="tool-upload">上传</button><button data-action="tool-unzip">解压 ZIP</button>
+    <button data-action="tool-upload">上传</button><button data-action="tool-unzip">解压 ZIP</button>${tool("tool-zip","download","打包下载当前目录",dir)}
     <input type="file" hidden aria-label="选择文件"></div>
     ${entries.join("") || "<small>空目录</small>"}`;
   return `${entries.length} 项`;
 }
 
-function editor(panel,env,path,text) {
+async function editor(panel,env,path,text) {
   const dir = panel.dataset.dir;
   const initial = path || (dir ? dir+"/" : "");
   $("fieldset",panel).innerHTML=`<form>
     <label>文件路径<input required maxlength="512" value="${esc(initial)}" ${path?"readonly":""}></label>
-    <textarea aria-label="文本内容" spellcheck="false"></textarea><div class="tool-line">
+    <div class="code-editor"><pre class="hljs" aria-hidden="true"></pre><textarea aria-label="文本内容" wrap="off" spellcheck="false"></textarea></div><div class="tool-line">
     <button type="button" data-action="tool-dir" data-value="${esc(dir)}">返回</button>
     <div class="spacer"></div><button class="primary" type="submit">${icon("check")}保存</button></div></form>`;
-  $("textarea",panel).value=text;
+  const input=$("textarea",panel),preview=$(".hljs",panel);
+  input.value=text;
+  const update=()=>{
+    const ext=$("input",panel).value.split(".").at(-1).toLowerCase();
+    const paint=window.hljs && input.value.length<64000 && window.hljs.getLanguage(ext);
+    input.classList.toggle("colored",!!paint);
+    if(paint) preview.innerHTML=window.hljs.highlight(input.value,{language:ext,ignoreIllegals:true}).value+"\n";
+    else preview.textContent="";
+    preview.scrollTo(input.scrollLeft,input.scrollTop);
+  };
+  input.oninput=$("input",panel).oninput=update;
+  input.onscroll=()=>preview.scrollTo(input.scrollLeft,input.scrollTop);
   $("form",panel).onsubmit=event=>{
     event.preventDefault();
     const target=$("input",panel).value;
@@ -217,6 +303,8 @@ function editor(panel,env,path,text) {
       if (await run(panel,"WRITE",{path:target,data})) return files(panel,env,dir);
     });
   };
+  if(!window.hljs)await script("highlight.min.js").catch(()=>{});
+  if(input.isConnected)update();
 }
 
 function upload(panel,env,unzip) {
@@ -237,14 +325,14 @@ function upload(panel,env,unzip) {
   input.click();
 }
 
-async function readFile(panel,env,path,download) {
-  const result=await run(panel,"READ",{path});
+async function readFile(panel,env,path,download,zip=false) {
+  const result=await run(panel,zip?"ZIP":"READ",{path});
   if (!result) return;
   const data=Uint8Array.from(atob(result.data || ""),c=>c.charCodeAt(0));
   if (download) {
     const a=document.createElement("a");
     a.href=URL.createObjectURL(new Blob([data],{type:"application/octet-stream"}));
-    a.download=path.split("/").at(-1);
+    a.download=zip?(path.split("/").at(-1)||env.name)+".zip":path.split("/").at(-1);
     a.click();
     setTimeout(()=>URL.revokeObjectURL(a.href),30000);
     return;
@@ -254,7 +342,7 @@ async function readFile(panel,env,path,download) {
     text=new TextDecoder("utf-8",{fatal:true}).decode(data);
     if (text.includes("\0")) throw new Error();
   } catch {throw new Error("不是可编辑的 UTF-8 文本，请下载文件");}
-  editor(panel,env,path,text);
+  return editor(panel,env,path,text);
 }
 
 async function backups(panel,env) {
@@ -271,7 +359,8 @@ async function backups(panel,env) {
     ${tool("tool-tab","refresh-cw","刷新","backups")}</div>
     <form><div class="grid"><label>目标<select id="backup-destination">
     ${option("local","节点本地",!schedule.remote)}${option("remote","S3 对象存储",schedule.remote)}</select></label>
-    <label>间隔（小时，0 停用）<input type="number" min="0" max="720" required value="${schedule.everyHours}"></label></div>
+    <label>间隔（小时，0 停用）<input id="backup-hours" type="number" min="0" max="720" required value="${schedule.everyHours}"></label>
+    <label>计划备份保留份数（0 不清理）<input id="keep-backups" type="number" min="0" max="99" required value="${schedule.keepLast||0}"></label></div>
     <div class="tool-line"><button type="submit">${icon("clock")}保存计划</button>
     <button type="button" class="primary" data-action="tool-backup" ${items.length>=100?"disabled":""}>${icon("database")}立即备份</button></div></form>
     <div class="tool-line"><small>${nextRun?`下次 ${time(nextRun)}`:"计划已停用"}</small>${lastStatus?badge(lastStatus,true):""}</div>
@@ -280,7 +369,9 @@ async function backups(panel,env) {
   $("form",panel).onsubmit=event=>{
     event.preventDefault();
     busy(panel,async()=>{
-      const body={everyHours:Number($("input",panel).value),remote:$("#backup-destination",panel).value==="remote"};
+      const body={everyHours:Number($("#backup-hours",panel).value),remote:$("#backup-destination",panel).value==="remote",keepLast:Number($("#keep-backups",panel).value)};
+      if(body.everyHours&&body.keepLast&&(!schedule.keepLast||body.keepLast<schedule.keepLast||schedule.remote!==body.remote)
+        &&!confirm(`将自动删除此存储位置超出最近 ${body.keepLast} 份的计划备份，手动备份不受影响。确认保存？`))return;
       await request(`${envURL(env)}/backup-schedule`,{method:"PUT",body});
       if (active(panel)) return backups(panel,env);
     });
@@ -297,7 +388,8 @@ export async function toolAction(name,value) {
     return;
   }
   const panel=$("#environment-tools");
-  const env=state.envs.find(e=>e.id===(name==="tool-open"?value:panel?.dataset.env));
+  const id=name==="tool-open"?value:panel?.dataset.env;
+  const env=state.envs.find(e=>e.id===id)||(id?await request(envPath(id)):null);
   if (!env) throw new Error("环境已改变，请刷新后重试");
   if (name==="tool-open") return openPanel(env);
   if (!active(panel)) return;
@@ -307,6 +399,7 @@ export async function toolAction(name,value) {
     switch (name) {
       case "tool-dir": return files(panel,env,value);
       case "tool-new": return editor(panel,env,"","");
+      case "tool-zip": return readFile(panel,env,value,true,true);
       case "tool-edit": case "tool-download": return readFile(panel,env,value,name==="tool-download");
       case "tool-mode": {
         const old=Array.from(panel.querySelectorAll("[data-mode]")).find(b=>b.dataset.value===value)?.dataset.mode || "";

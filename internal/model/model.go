@@ -101,6 +101,9 @@ type CreateEnvironmentRequest struct {
 	NodeID            string                `json:"nodeId,omitempty"`
 	Region            string                `json:"region,omitempty"`
 	PortCount         int                   `json:"portCount,omitempty"`
+	UploadMbps        int64                 `json:"uploadMbps,omitempty"`
+	DownloadMbps      int64                 `json:"downloadMbps,omitempty"`
+	VolumeGiB         int64                 `json:"volumeGiB,omitempty"`
 	ClientReferenceID string                `json:"clientReferenceId,omitempty"`
 	Name              string                `json:"name"`
 	Description       string                `json:"description,omitempty"`
@@ -201,7 +204,10 @@ type NodeCapacity struct {
 }
 
 type NodeCapabilities struct {
-	DiskQuota bool `json:"diskQuota"`
+	RestoreOnCreate bool `json:"restoreOnCreate,omitempty"`
+	DiskQuota       bool `json:"diskQuota"`
+	Bandwidth       bool `json:"bandwidth,omitempty"`
+	VolumeQuota     bool `json:"volumeQuota,omitempty"`
 }
 
 type NodeRegistration struct {
@@ -213,22 +219,29 @@ type NodeRegistration struct {
 	DockerVersion    string           `json:"dockerVersion,omitempty"`
 }
 
+type CleanupTarget struct {
+	EnvironmentID string `json:"environmentId"`
+	Volume        bool   `json:"volume"`
+}
+
 type AgentTask struct {
-	Tool          *ToolRequest    `json:"tool,omitempty"`
-	DesiredState  string          `json:"desiredState,omitempty"`
-	LogLimit      int             `json:"logLimit,omitempty"`
-	LogSince      time.Time       `json:"logSince,omitzero"`
-	ID            string          `json:"id"`
-	NodeID        string          `json:"nodeId"`
-	EnvironmentID string          `json:"environmentId"`
-	OperationID   string          `json:"operationId"`
-	Action        string          `json:"action"`
-	Revision      int64           `json:"revision"`
-	Spec          EnvironmentSpec `json:"spec"`
-	LeaseToken    string          `json:"leaseToken"`
-	CreatedAt     time.Time       `json:"createdAt"`
-	TenantID      string          `json:"-"`
-	ProjectID     string          `json:"-"`
+	InitialRestore *ToolRequest     `json:"initialRestore,omitempty"`
+	Tool           *ToolRequest     `json:"tool,omitempty"`
+	DesiredState   string           `json:"desiredState,omitempty"`
+	LogLimit       int              `json:"logLimit,omitempty"`
+	LogSince       time.Time        `json:"logSince,omitzero"`
+	ID             string           `json:"id"`
+	NodeID         string           `json:"nodeId"`
+	EnvironmentID  string           `json:"environmentId"`
+	OperationID    string           `json:"operationId"`
+	Action         string           `json:"action"`
+	Revision       int64            `json:"revision"`
+	Spec           EnvironmentSpec  `json:"spec"`
+	PreviousSpec   *EnvironmentSpec `json:"previousSpec,omitempty"`
+	LeaseToken     string           `json:"leaseToken"`
+	CreatedAt      time.Time        `json:"createdAt"`
+	TenantID       string           `json:"-"`
+	ProjectID      string           `json:"-"`
 }
 
 type TaskProgress struct {
@@ -239,6 +252,7 @@ type TaskProgress struct {
 }
 
 type TaskResult struct {
+	RolledBack bool            `json:"rolledBack,omitempty"`
 	Tool       *ToolResult     `json:"tool,omitempty"`
 	Logs       []string        `json:"logs,omitempty"`
 	LeaseToken string          `json:"leaseToken"`
@@ -314,6 +328,9 @@ func (t Template) Resolve(r CreateEnvironmentRequest) (EnvironmentSpec, error) {
 	if err := r.Validate(); err != nil {
 		return EnvironmentSpec{}, err
 	}
+	if r.VolumeGiB > 0 && t.VolumePath == "" {
+		return EnvironmentSpec{}, errors.New("volumeGiB requires a template with a persistent data volume")
+	}
 	for _, v := range r.Env {
 		if v.ValueFrom != nil || !slices.Contains(t.AllowedEnv, v.Name) {
 			return EnvironmentSpec{}, fmt.Errorf("template does not allow variable %q", v.Name)
@@ -375,6 +392,12 @@ func (r *CreateEnvironmentRequest) ApplyDefaults() {
 }
 
 func (r CreateEnvironmentRequest) Validate() error {
+	if r.UploadMbps < 0 || r.UploadMbps > 1_000_000 || r.DownloadMbps < 0 || r.DownloadMbps > 1_000_000 {
+		return errors.New("uploadMbps and downloadMbps must be between 0 and 1000000")
+	}
+	if r.VolumeGiB < 0 || r.VolumeGiB > 200 {
+		return errors.New("volumeGiB must be between 0 and 200")
+	}
 	if len(r.NodeID) > 128 || len(r.Region) > 128 || r.PortCount < 0 || r.PortCount > 10 {
 		return errors.New("invalid node, region or port count")
 	}

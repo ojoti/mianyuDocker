@@ -1,0 +1,103 @@
+# Disposable Linux test hosts only. The two privileged daemons never receive
+# the host socket or host data paths, and only listen on per-node Unix sockets.
+x-engine: &engine
+  image: docker:28-dind
+  privileged: true
+  command: ["dockerd", "--host=unix:///run/test/engine.sock", "--group=root", "--storage-driver=vfs"]
+  environment:
+    DOCKER_HOST: unix:///run/test/engine.sock
+    DOCKER_TLS_CERTDIR: ""
+  healthcheck:
+    test: ["CMD", "docker", "info"]
+    interval: 3s
+    timeout: 5s
+    retries: 40
+
+x-agent: &agent
+  build:
+    context: ..
+    target: node-agent
+  group_add: ["0"]
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-agent-env: &agent-env
+  CONTROL_PLANE_URL: http://control-plane:8080
+  DOCKER_HOST: unix:///run/test/engine.sock
+  AGENT_CPU_MILLI: 2000
+  AGENT_MEMORY_MIB: 2048
+  AGENT_POLL_INTERVAL: 500ms
+  MIANYU_S3_BUCKET: ${TEST_S3_BUCKET:-}
+  MIANYU_S3_ENDPOINT: ${TEST_S3_ENDPOINT:-}
+  MIANYU_S3_REGION: ${TEST_S3_REGION:-}
+  MIANYU_S3_ACCESS_KEY: ${TEST_S3_ACCESS_KEY:-}
+  MIANYU_S3_SECRET_KEY: ${TEST_S3_SECRET_KEY:-}
+
+services:
+  engine-a:
+    <<: *engine
+    volumes: ["socket-a:/run/test", "engine-a:/var/lib/docker"]
+  engine-b:
+    <<: *engine
+    volumes: ["socket-b:/run/test", "engine-b:/var/lib/docker"]
+  database:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: test
+      POSTGRES_PASSWORD: ${TEST_PG:?Run multinode-test.py}
+    tmpfs: ["/var/lib/postgresql/data:size=256m"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "test"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  control-plane:
+    build:
+      context: ..
+      target: control-plane
+    depends_on:
+      database: {condition: service_healthy}
+    ports: ["127.0.0.1::8080"]
+    environment:
+      DATABASE_URL: postgres://test:${TEST_PG:?}@database:5432/test?sslmode=disable
+      JWT_SECRET: ${TEST_JWT:?}
+      AGENT_ID: test-a
+      AGENT_TOKEN: ${TEST_TOKEN_A:?}
+      API_CLIENT_SECRET: ${TEST_API:?}
+      CONSOLE_PASSWORD: ${TEST_ADMIN:?}
+      MIGRATIONS_DIR: /app/migrations
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  agent-a:
+    <<: *agent
+    depends_on:
+      control-plane: {condition: service_healthy}
+      engine-a: {condition: service_healthy}
+    environment:
+      <<: *agent-env
+      AGENT_ID: test-a
+      AGENT_TOKEN: ${TEST_TOKEN_A:?}
+    volumes: ["socket-a:/run/test", "archives-a:/var/lib/mianyu/backups"]
+  agent-b:
+    <<: *agent
+    depends_on:
+      control-plane: {condition: service_healthy}
+      engine-b: {condition: service_healthy}
+    environment:
+      <<: *agent-env
+      AGENT_ID: test-b
+      AGENT_TOKEN: ${TEST_TOKEN_B:?}
+    volumes: ["socket-b:/run/test", "archives-b:/var/lib/mianyu/backups"]
+
+volumes:
+  engine-a:
+  engine-b:
+  socket-a:
+  socket-b:
+  archives-a:
+  archives-b:

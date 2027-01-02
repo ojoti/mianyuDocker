@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/mianyu-cloud/mianyu-docker/internal/config"
-	"github.com/mianyu-cloud/mianyu-docker/internal/identity"
-	"github.com/mianyu-cloud/mianyu-docker/internal/store"
+	"github.com/ojoti/mianyuDocker/internal/config"
+	"github.com/ojoti/mianyuDocker/internal/identity"
+	"github.com/ojoti/mianyuDocker/internal/store"
 )
 
 func RegisterWebhook(ctx context.Context, db *store.DB, c config.ControlPlane) error {
@@ -71,7 +71,7 @@ func Deliver(ctx context.Context, db *store.DB, c config.ControlPlane, client *h
 			WHERE o.tenant_id=$1 AND o.project_id=$2 AND w.id=$3 AND o.available_at<=clock_timestamp()
 			AND (o.status='PENDING' OR (o.status='DISPATCHING' AND o.lock_expires_at<clock_timestamp()))
 			ORDER BY o.available_at,o.created_at LIMIT 1 FOR UPDATE OF o SKIP LOCKED)
-		RETURNING id,payload,delivery_attempts,clock_timestamp()`, c.APITenantID, c.APIProjectID, c.WebhookID, lease).Scan(&event, &body, &attempt, &started)
+		RETURNING id,payload,delivery_attempts-replay_base,clock_timestamp()`, c.APITenantID, c.APIProjectID, c.WebhookID, lease).Scan(&event, &body, &attempt, &started)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}

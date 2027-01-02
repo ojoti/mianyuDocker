@@ -14,18 +14,20 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/mianyu-cloud/mianyu-docker/internal/auth"
+	"github.com/ojoti/mianyuDocker/internal/auth"
 )
 
 type clientPolicy struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Scopes  []string `json:"scopes"`
-	CIDRs   []string `json:"cidrs"`
-	RPM     int      `json:"rpm"`
-	Enabled bool     `json:"enabled"`
-	Builtin bool     `json:"builtin"`
-	Hash    string   `json:"-"`
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Scopes    []string `json:"scopes"`
+	CIDRs     []string `json:"cidrs"`
+	RPM       int      `json:"rpm"`
+	Enabled   bool     `json:"enabled"`
+	Builtin   bool     `json:"builtin"`
+	Hash      string   `json:"-"`
+	TenantID  string   `json:"-"`
+	ProjectID string   `json:"-"`
 }
 
 type requestLimits struct {
@@ -103,7 +105,7 @@ func (s *Server) builtinClient() clientPolicy {
 	if rpm == 0 {
 		rpm = 600
 	}
-	return clientPolicy{ID: s.cfg.APIClientID, Name: "初始客户端", Enabled: true, Builtin: true, Scopes: scopes, CIDRs: cidrs, RPM: rpm, Hash: clientHash(s.cfg.APIClientSecret)}
+	return clientPolicy{ID: s.cfg.APIClientID, Name: "初始客户端", Enabled: true, Builtin: true, Scopes: scopes, CIDRs: cidrs, RPM: rpm, Hash: clientHash(s.cfg.APIClientSecret), TenantID: s.cfg.APITenantID, ProjectID: s.cfg.APIProjectID}
 }
 
 func (s *Server) clientPolicy(ctx context.Context, id string) (clientPolicy, bool, error) {
@@ -114,9 +116,12 @@ func (s *Server) clientPolicy(ctx context.Context, id string) (clientPolicy, boo
 	if s.store == nil || len(id) > 128 {
 		return p, false, nil
 	}
-	err := s.store.Pool.QueryRow(ctx, `SELECT id,name,scopes,cidrs,rpm,enabled,secret_hash FROM api_clients
-		WHERE tenant_id=$1 AND project_id=$2 AND id=$3`, s.cfg.APITenantID, s.cfg.APIProjectID, id).
-		Scan(&p.ID, &p.Name, &p.Scopes, &p.CIDRs, &p.RPM, &p.Enabled, &p.Hash)
+	err := s.store.Pool.QueryRow(ctx, `SELECT c.id,c.name,c.scopes,c.cidrs,c.rpm,c.enabled,c.secret_hash,c.tenant_id,c.project_id
+		FROM api_clients c JOIN projects p ON p.id=c.project_id AND p.tenant_id=c.tenant_id JOIN tenants t ON t.id=c.tenant_id
+		WHERE c.id=$3 AND p.status='ACTIVE' AND t.status='ACTIVE' AND ((c.tenant_id=$1 AND c.project_id=$2)
+		OR EXISTS (SELECT 1 FROM commerce_partners WHERE project_id=c.project_id AND tenant_id=c.tenant_id))`,
+		s.cfg.APITenantID, s.cfg.APIProjectID, id).
+		Scan(&p.ID, &p.Name, &p.Scopes, &p.CIDRs, &p.RPM, &p.Enabled, &p.Hash, &p.TenantID, &p.ProjectID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, false, nil
 	}
@@ -126,7 +131,7 @@ func (s *Server) clientPolicy(ctx context.Context, id string) (clientPolicy, boo
 func (s *Server) checkClient(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, ok := claimsFromContext(r.Context())
-		if !ok || c.TenantID != s.cfg.APITenantID || c.ProjectID != s.cfg.APIProjectID {
+		if !ok {
 			writeError(w, r, 403, CodeForbidden, "project not authorized", false)
 			return
 		}
@@ -135,7 +140,7 @@ func (s *Server) checkClient(next http.Handler) http.Handler {
 			s.failure(w, r, err)
 			return
 		}
-		if !found || !p.Enabled || !withinPolicy(strings.Fields(c.Scope), p.Scopes) || !allowedSource(r, p.CIDRs) {
+		if !found || !p.Enabled || p.TenantID != c.TenantID || p.ProjectID != c.ProjectID || !withinPolicy(strings.Fields(c.Scope), p.Scopes) || !allowedSource(r, p.CIDRs) {
 			writeError(w, r, 403, CodeForbidden, "client access denied", false)
 			return
 		}

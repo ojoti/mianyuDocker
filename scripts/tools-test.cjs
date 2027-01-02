@@ -152,7 +152,8 @@ async function run(page) {
   await tab("backups");
   await visible("#backup-destination");
   await el("#backup-destination").selectOption("remote");
-  await el('#environment-tools input[type=number]').fill("24");
+  await el("#backup-hours").fill("24");
+  assert.equal(await el("#keep-backups").inputValue(),"0");
   await el("#environment-tools form button[type=submit]").click();
   await visible("#environment-tools small:has-text('下次')");
   await click("tool-backup");

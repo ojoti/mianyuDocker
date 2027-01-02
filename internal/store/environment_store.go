@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -39,20 +40,38 @@ func (db *DB) GetEnvironment(ctx context.Context, tenantID, projectID, envID str
 	return rec, err
 }
 
-func (db *DB) ListEnvironments(ctx context.Context, tenantID, projectID, phase, clientRef string, limit int, cursor string) ([]EnvironmentRecord, string, error) {
-	var before *time.Time
-	if cursor != "" {
-		t, err := time.Parse(time.RFC3339Nano, cursor)
-		if err != nil {
-			return nil, "", err
-		}
-		before = &t
+func (db *DB) ListEnvironments(ctx context.Context, tenantID, projectID, phase, clientRef, search, sort string, limit int, cursor string) ([]EnvironmentRecord, string, error) {
+	if len(search) > 128 || len(cursor) > 256 || limit < 1 || limit > 200 {
+		return nil, "", ErrInvalid
 	}
-	rows, err := db.Pool.Query(ctx, environmentSelect+`
+	column, order, cmp := "created_at", "DESC", "<"
+	switch sort {
+	case "", "latest":
+	case "oldest":
+		order, cmp = "ASC", ">"
+	case "expiry":
+		column, order, cmp = "expires_at", "ASC", ">"
+	default:
+		return nil, "", ErrInvalid
+	}
+	var before *time.Time
+	var id string
+	if cursor != "" {
+		stamp, after, hasID := strings.Cut(cursor, "~")
+		t, err := time.Parse(time.RFC3339Nano, stamp)
+		if err != nil || (hasID && !strings.HasPrefix(after, "env_")) {
+			return nil, "", ErrInvalid
+		}
+		before, id = &t, after
+	}
+	// Only allowlisted column names and operators enter the SQL text.
+	query := fmt.Sprintf(`
 		WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.deleted_at IS NULL
 		AND ($3='' OR e.phase=$3) AND ($4='' OR e.client_reference_id=$4)
-		AND ($5::timestamptz IS NULL OR e.created_at<$5)
-		ORDER BY e.created_at DESC,e.id LIMIT $6`, tenantID, projectID, phase, clientRef, before, limit+1)
+		AND ($5::timestamptz IS NULL OR e.%[1]s %[2]s $5 OR ($8<>'' AND e.%[1]s=$5 AND e.id %[2]s $8))
+		AND ($7='' OR position(lower($7) in lower(concat_ws(' ',e.name,e.id,e.client_reference_id,e.template_id)))>0)
+		ORDER BY e.%[1]s %[3]s,e.id %[3]s LIMIT $6`, column, cmp, order)
+	rows, err := db.Pool.Query(ctx, environmentSelect+query, tenantID, projectID, phase, clientRef, before, limit+1, search, id)
 	if err != nil {
 		return nil, "", err
 	}
@@ -68,7 +87,12 @@ func (db *DB) ListEnvironments(ctx context.Context, tenantID, projectID, phase, 
 	next := ""
 	if len(items) > limit {
 		items = items[:limit]
-		next = items[limit-1].CreatedAt.Format(time.RFC3339Nano)
+		last := items[limit-1]
+		stamp := last.CreatedAt
+		if column == "expires_at" {
+			stamp = *last.Status.ExpiresAt
+		}
+		next = stamp.Format(time.RFC3339Nano) + "~" + last.ID
 	}
 	return items, next, rows.Err()
 }

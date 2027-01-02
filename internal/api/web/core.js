@@ -35,13 +35,14 @@ export const uid = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), 
 export const envPath = id => `/environments/${encodeURIComponent(id)}`;
 export const projectPath = id => `/projects/${encodeURIComponent(id)}`;
 export const state = {overview:null, templates:[], envs:[], view:"environments", query:"", phase:"", page:1,
-  ops:[], cursors:[""], next:"", opStatus:"", session:0};
+  envCursors:[""],envNext:"",sort:"latest",selected:new Set(),project:"",ops:[], cursors:[""], next:"", opStatus:"", session:0};
 export const pages = {
-  environments:["环境管理","boxes"], templates:["环境模板","layers"], images:["镜像管理","container"],
+  environments:["环境管理","boxes"],market:["应用市场","layout-grid"],templates:["环境模板","layers"], images:["镜像管理","container"],
+  backups:["备份与快照","database"],copies:["克隆与迁移","copy"],routes:["域名路由","network"],
   nodes:["节点与配额","server"],operations:["操作记录","history"],
   products:["产品套餐","layout-grid"],customers:["客户管理","user"],orders:["订单管理","file-text"],
   alerts:["告警中心","circle-alert"],audit:["审计日志","shield-check"],
-  clients:["API 客户端","key-round"],api:["API 对接","code-xml"],settings:["系统设置","settings-2"]
+  clients:["API 客户端","key-round"],api:["API 对接","code-xml"],deliveries:["回调投递","history"],settings:["系统设置","settings-2"]
 };
 const messages = {
   UNAUTHORIZED:"账号、密码或动态口令不正确",FORBIDDEN:"当前配置或权限不允许此操作",VALIDATION_ERROR:"参数不符合要求，请检查输入",
@@ -50,13 +51,14 @@ const messages = {
   IDEMPOTENCY_KEY_REUSED:"请求编号已使用，请重新打开表单",SPEC_VERSION_CONFLICT:"配置已被修改，请关闭表单并刷新后重试",
   RUNTIME_UNAVAILABLE:"服务暂不可用，请检查节点后重试",ENVIRONMENT_NOT_FOUND:"找不到该环境",OPERATION_NOT_FOUND:"找不到该任务",
   RATE_LIMITED:"请求过多，请稍后重试",IMAGE_PULL_FAILED:"镜像拉取失败",CONTAINER_CREATE_FAILED:"创建或健康检查失败",
-  CONTAINER_START_FAILED:"启动失败",CLEANUP_FAILED:"资源清理未确认，请检查节点",RUNTIME_ERROR:"容器运行时错误"
+  CONTAINER_START_FAILED:"启动失败",REBUILD_ROLLED_BACK:"重建失败，已恢复原服务",CLEANUP_FAILED:"资源清理未确认，请检查节点",RUNTIME_ERROR:"容器运行时错误"
 };
 export const problem = err => messages[err?.code] || err?.message || "请求未完成";
 export async function request(path, options = {}) {
   const authPath = path==="/login" || path==="/logout";
   const {method="GET", body, key, etag} = options;
   const headers = {"X-Mianyu-Console":"1"};
+  if(!authPath && state.project) headers["X-Mianyu-Project"]=state.project;
   if (body) headers["Content-Type"] = "application/json";
   if (key) headers["Idempotency-Key"] = key;
   if (etag) headers["If-Match"] = etag;

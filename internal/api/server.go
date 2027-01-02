@@ -6,20 +6,19 @@ import (
 	"net/http"
 	"time"
 
-	contract "github.com/mianyu-cloud/mianyu-docker/api"
-	"github.com/mianyu-cloud/mianyu-docker/internal/auth"
-	"github.com/mianyu-cloud/mianyu-docker/internal/config"
-	"github.com/mianyu-cloud/mianyu-docker/internal/scheduler"
-	"github.com/mianyu-cloud/mianyu-docker/internal/store"
+	contract "github.com/ojoti/mianyuDocker/api"
+	"github.com/ojoti/mianyuDocker/internal/auth"
+	"github.com/ojoti/mianyuDocker/internal/config"
+	"github.com/ojoti/mianyuDocker/internal/store"
 )
 
 // Server 是控制面 HTTP 服务器，聚合了所有路由和中间件配置。
 type Server struct {
+	ingress      ingressConfig
 	store        *store.DB
 	tokenService *auth.TokenService
 	cfg          config.ControlPlane
 	logger       *slog.Logger
-	logs         scheduler.LogRequests
 	rates        requestLimits
 	httpServer   *http.Server
 }
@@ -74,6 +73,7 @@ func (s *Server) routes() http.Handler {
 
 	// Internal Agent API（agentAuthMiddleware 保护，agentHandler 自行做路径分发）
 	mux.Handle("/internal/v1/agents/", s.agents())
+	mux.HandleFunc("POST /internal/v1/agents/{node}/terminal/{id}", s.terminalExchange)
 
 	// External API（authMiddleware 保护）
 	extMux := http.NewServeMux()
@@ -87,6 +87,7 @@ func (s *Server) routes() http.Handler {
 	extMux.HandleFunc("PATCH /api/v1/environments/{environmentId}", s.write("UPDATE_ENVIRONMENT"))
 	extMux.HandleFunc("DELETE /api/v1/environments/{environmentId}", s.write("DELETE_ENVIRONMENT"))
 	extMux.HandleFunc("POST /api/v1/environments/{environmentId}/actions/start", s.write("START_ENVIRONMENT"))
+	extMux.HandleFunc("POST /api/v1/environments/{environmentId}/actions/clone", s.write("CLONE_ENVIRONMENT"))
 	extMux.HandleFunc("POST /api/v1/environments/{environmentId}/actions/stop", s.write("STOP_ENVIRONMENT"))
 	extMux.HandleFunc("POST /api/v1/environments/{environmentId}/actions/restart", s.write("RESTART_ENVIRONMENT"))
 	extMux.HandleFunc("POST /api/v1/environments/{environmentId}/actions/reinstall", s.write("REINSTALL_ENVIRONMENT"))
@@ -96,6 +97,9 @@ func (s *Server) routes() http.Handler {
 	extMux.HandleFunc("GET /api/v1/environments/{environmentId}/events", s.handleGetEvents)
 	extMux.HandleFunc("GET /api/v1/environments/{environmentId}/logs", s.handleLogs)
 	s.mountAdmin(extMux)
+	s.mountUpdates(extMux)
+	s.mountWorkspace(extMux)
+	extMux.HandleFunc("POST /api/v1/admin/terminal/{id}", s.terminalExchange)
 	s.mountFleet(extMux)
 	s.mountCommerce(extMux, mux)
 	s.mountTools(extMux)
@@ -108,13 +112,27 @@ func (s *Server) routes() http.Handler {
 
 // Start 启动 HTTP 服务器，阻塞直到 ctx 被取消或服务器出错。
 func (s *Server) Start(ctx context.Context) error {
+	ingress, err := readIngress(s.cfg.AllowPublicPorts)
+	if err != nil {
+		return err
+	}
+	s.ingress = ingress
 	s.httpServer = &http.Server{
 		Addr:              s.cfg.HTTPAddr,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 		Handler: s.routes(),
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
+	if ingress.addr != "" {
+		https := s.ingressServer()
+		defer https.Close()
+		go func() {
+			if err := https.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
+				errCh <- err
+			}
+		}()
+	}
 	go func() {
 		if err := s.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errCh <- err

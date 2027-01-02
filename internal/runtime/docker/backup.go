@@ -16,11 +16,18 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 const backupDirectory = "/var/lib/mianyu/backups"
-const backupLimit = 1 << 30
+
+func archiveLimit() int64 {
+	gib, err := strconv.ParseInt(os.Getenv("MIANYU_BACKUP_LIMIT_GIB"), 10, 64)
+	if err != nil || gib < 1 || gib > model.MaxArchiveSize>>30 {
+		return 1 << 30
+	}
+	return gib << 30
+}
 
 type boundedWriter struct {
 	dst  io.Writer
@@ -39,6 +46,7 @@ func (w *boundedWriter) Write(p []byte) (int, error) {
 // The Docker archive includes the mount's basename. Strip that one component,
 // and rebuild each header so metadata cannot recreate links, devices or xattrs.
 func filterArchive(src io.Reader, dst io.Writer, root, user string) error {
+	backupLimit := archiveLimit()
 	uid, gid, _ := strings.Cut(user, ":")
 	u, _ := strconv.Atoi(uid)
 	g, _ := strconv.Atoi(gid)
@@ -84,12 +92,12 @@ func filterArchive(src io.Reader, dst io.Writer, root, user string) error {
 	return w.Close()
 }
 
-func backupFile(q model.ToolRequest) string {
-	return filepath.Join(backupDirectory, q.EnvironmentID, q.BackupID+".tar")
+func (c *Client) backupFile(q model.ToolRequest) string {
+	return filepath.Join(c.archiveDir, q.ArchiveEnvironment(), q.BackupID+".tar")
 }
 
 func (c *Client) backup(ctx context.Context, id, root, user string, q model.ToolRequest) (*model.ToolResult, error) {
-	file := backupFile(q)
+	file := c.backupFile(q)
 	dir := filepath.Dir(file)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
@@ -115,7 +123,7 @@ func (c *Client) backup(ctx context.Context, id, root, user string, q model.Tool
 		return nil, err
 	}
 	if q.Remote {
-		if err = transferS3(ctx, q, "upload", f.Name(), nil); err != nil {
+		if err = c.transfer(ctx, q, "upload", f.Name(), nil); err != nil {
 			return nil, err
 		}
 	} else if err = os.Rename(f.Name(), file); err != nil {
@@ -125,16 +133,45 @@ func (c *Client) backup(ctx context.Context, id, root, user string, q model.Tool
 }
 
 func (c *Client) restore(ctx context.Context, apiPath, file, root, user string, q model.ToolRequest) (*model.ToolResult, error) {
+	return c.readBackup(ctx, file, q, func(archive io.Reader) error {
+		// Reject existing symlink targets before extracting an overlay into a stopped volume.
+		res, err := c.do(ctx, "GET", apiPath, nil, nil)
+		if err != nil {
+			return err
+		}
+		err = filterArchive(res.Body, io.Discard, root, user)
+		res.Body.Close()
+		if err != nil {
+			return err
+		}
+		res, err = c.do(ctx, "PUT", apiPath+"&copyUIDGID=true&noOverwriteDirNonDir=true", archive, map[string]string{"Content-Type": "application/x-tar"})
+		if err != nil {
+			return err
+		}
+		return res.Body.Close()
+	})
+}
+
+// Both verification and recovery check the actual stored bytes, not metadata
+// from the backup catalog. Only recovery supplies an apply callback.
+func (c *Client) readBackup(ctx context.Context, file string, q model.ToolRequest, apply func(io.Reader) error) (*model.ToolResult, error) {
+	if digest, err := hex.DecodeString(q.Digest); err != nil || len(digest) != sha256.Size {
+		return nil, errors.New("invalid backup checksum")
+	}
+	backupLimit := archiveLimit()
 	var f *os.File
 	var err error
 	if q.Remote {
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			return nil, err
+		}
 		f, err = os.CreateTemp(filepath.Dir(file), ".restore-")
 		if err != nil {
 			return nil, err
 		}
 		defer os.Remove(f.Name())
 		defer f.Close()
-		if err = transferS3(ctx, q, "download", "", &boundedWriter{f, backupLimit}); err != nil {
+		if err = c.transfer(ctx, q, "download", "", &boundedWriter{f, backupLimit}); err != nil {
 			return nil, err
 		}
 		if _, err = f.Seek(0, 0); err != nil {
@@ -148,37 +185,54 @@ func (c *Client) restore(ctx context.Context, apiPath, file, root, user string, 
 		defer f.Close()
 	}
 	hash := sha256.New()
-	n, err := io.Copy(hash, io.LimitReader(f, backupLimit+1))
-	if err != nil || n > backupLimit || hex.EncodeToString(hash.Sum(nil)) != q.Digest {
+	limited := &io.LimitedReader{R: f, N: backupLimit + 1}
+	stream := io.TeeReader(limited, hash)
+	entries := tar.NewReader(stream)
+	seen := make(map[string]bool)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		h, err := entries.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !model.ToolPathValid(h.Name) || seen[h.Name] || len(seen) >= 50000 ||
+			(h.Typeflag != tar.TypeDir && h.Typeflag != tar.TypeReg) || h.Linkname != "" ||
+			len(h.Xattrs) != 0 || h.Mode&^0777 != 0 || h.Uid <= 0 || h.Gid <= 0 {
+			return nil, errors.New("invalid stored backup entry")
+		}
+		seen[h.Name] = true
+	}
+	// filterArchive writes a single complete tar with no trailing payload.
+	if n, err := io.CopyN(io.Discard, stream, 1); err != io.EOF || n != 0 {
+		return nil, errors.New("unexpected data after backup")
+	}
+	n := backupLimit + 1 - limited.N
+	digest := hex.EncodeToString(hash.Sum(nil))
+	if n < 1024 || n > backupLimit || digest != q.Digest {
 		return nil, errors.New("backup checksum mismatch")
 	}
-	if _, err = f.Seek(0, 0); err != nil {
-		return nil, err
+	if apply != nil {
+		if _, err = f.Seek(0, 0); err != nil {
+			return nil, err
+		}
+		if err := apply(io.LimitReader(f, n)); err != nil {
+			return nil, err
+		}
 	}
-	// Reject existing symlink targets before extracting an overlay into a stopped volume.
-	res, err := c.do(ctx, "GET", apiPath, nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	err = filterArchive(res.Body, io.Discard, root, user)
-	res.Body.Close()
-	if err != nil {
-		return nil, err
-	}
-	res, err = c.do(ctx, "PUT", apiPath+"&copyUIDGID=true&noOverwriteDirNonDir=true", io.LimitReader(f, n), map[string]string{"Content-Type": "application/x-tar"})
-	if err != nil {
-		return nil, err
-	}
-	res.Body.Close()
-	return &model.ToolResult{BackupID: q.BackupID, Size: n, Digest: q.Digest}, nil
+	return &model.ToolResult{BackupID: q.BackupID, Size: n, Digest: digest}, nil
 }
 
 func (c *Client) dropBackup(ctx context.Context, q model.ToolRequest) (*model.ToolResult, error) {
 	var err error
 	if q.Remote {
-		err = transferS3(ctx, q, "delete", "", nil)
+		err = c.transfer(ctx, q, "delete", "", nil)
 	} else {
-		err = os.Remove(backupFile(q))
+		err = os.Remove(c.backupFile(q))
 		if errors.Is(err, os.ErrNotExist) {
 			err = nil
 		}
@@ -203,7 +257,7 @@ func transferS3(ctx context.Context, q model.ToolRequest, op, file string, out i
 		}
 		args = append(args, "--endpoint-url", endpoint)
 	}
-	target := "s3://" + bucket + "/mianyu/" + q.EnvironmentID + "/" + q.BackupID + ".tar"
+	target := "s3://" + bucket + "/mianyu/" + q.ArchiveEnvironment() + "/" + q.BackupID + ".tar"
 	switch op {
 	case "upload":
 		args = append(args, "s3", "cp", file, target, "--only-show-errors")

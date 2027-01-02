@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/mianyu-cloud/mianyu-docker/internal/identity"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/identity"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 const operationSelect = `SELECT o.id,o.tenant_id,o.project_id,o.environment_id,COALESCE(o.retried_operation_id,''),o.operation_type,
@@ -90,7 +90,7 @@ func (db *DB) enqueue(ctx context.Context, tx pgx.Tx, c Command) (Accepted, erro
 	var e *EnvironmentRecord
 	var err error
 	action := strings.TrimSuffix(c.Action, "_ENVIRONMENT")
-	if action == "CREATE" && c.RetryID == "" {
+	if action == "CREATE" && c.RetryID == "" && !c.commerceReplay {
 		if c.Order != nil {
 			if err := resolveOrder(ctx, tx, &c); err != nil {
 				return a, err
@@ -127,6 +127,14 @@ func (db *DB) enqueue(ctx context.Context, tx pgx.Tx, c Command) (Accepted, erro
 		if busy {
 			return a, ErrConflict
 		}
+		var locked bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM environment_copies WHERE source_id=$1 AND migrate AND finished_at IS NULL)
+			OR ($2 AND EXISTS(SELECT 1 FROM environment_copies WHERE target_id=$1))`, e.ID, c.RetryID != "" && action == "CREATE").Scan(&locked); err != nil {
+			return a, err
+		}
+		if locked {
+			return a, ErrConflict
+		}
 		if err := authorizeCommerce(ctx, tx, e, c); err != nil {
 			return a, err
 		}
@@ -151,7 +159,7 @@ func (db *DB) enqueue(ctx context.Context, tx pgx.Tx, c Command) (Accepted, erro
 			return a, ErrConflict
 		}
 	}
-	if (action == "PORTS" || action == "REINSTALL") && c.RetryID == "" {
+	if (action == "PORTS" || action == "REINSTALL") && c.RetryID == "" && !c.commerceReplay {
 		if c.ETag != fmt.Sprintf(`"revision-%d"`, e.Revision) {
 			return a, ErrVersion
 		}
@@ -193,18 +201,25 @@ func (db *DB) enqueue(ctx context.Context, tx pgx.Tx, c Command) (Accepted, erro
 	phase, desired := e.Status.Phase, e.Status.DesiredState
 	switch action {
 	case "CREATE":
-		if e.Status.NodeID != "" {
-			return a, ErrConflict
-		}
-		if err := db.assign(ctx, tx, e, c.AgentID, c.OfflineAfter); err != nil {
-			return a, err
+		if c.commerceReplay {
+			// The previous lease already activated the reservation on this node.
+			if e.OrderID == "" || e.Status.NodeID == "" || e.Status.ObservedRevision != 0 || phase != model.PhaseStopped {
+				return a, ErrConflict
+			}
+		} else {
+			if e.Status.NodeID != "" {
+				return a, ErrConflict
+			}
+			if err := db.assign(ctx, tx, e, c.AgentID, c.OfflineAfter, c.Copy != nil && c.Copy.BackupID != ""); err != nil {
+				return a, err
+			}
 		}
 		phase, desired = model.PhasePending, model.DesiredRunning
 		a.ResolvedTemplateVersion = e.Spec.TemplateVersion
 	case "REINSTALL", "PORTS":
 		phase = model.PhaseUpdating
 	case "UPDATE":
-		if c.RetryID == "" {
+		if c.RetryID == "" && !c.commerceResize {
 			if c.ETag != fmt.Sprintf(`"revision-%d"`, e.Revision) {
 				return a, ErrVersion
 			}
@@ -253,6 +268,9 @@ func (db *DB) enqueue(ctx context.Context, tx pgx.Tx, c Command) (Accepted, erro
 			phase, desired = model.PhaseProvisioning, model.DesiredRunning
 		}
 	case "DELETE":
+		if err := finishCopy(ctx, tx, e.ID, false); err != nil {
+			return a, err
+		}
 		if phase == model.PhaseDeleted || phase == model.PhaseDeleting || phase == model.PhaseExpiring {
 			err := tx.QueryRow(ctx, `SELECT id,status,created_at FROM operations WHERE environment_id=$1 AND operation_type='DELETE_ENVIRONMENT'
 				ORDER BY created_at DESC LIMIT 1`, e.ID).Scan(&a.OperationID, &a.Status, &a.CreatedAt)

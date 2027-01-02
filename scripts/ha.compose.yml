@@ -1,0 +1,25 @@
+# Compose >=2.24.4. Use with docker-compose.yml; never start a second node-agent.
+services:
+  control-plane:
+    ports: !reset []
+    deploy:
+      replicas: 2
+  proxy:
+    image: haproxy:3.2-alpine
+    depends_on:
+      control-plane:
+        condition: service_healthy
+    restart: unless-stopped
+    ports:
+      - "${CONTROL_PLANE_BIND_ADDRESS:-127.0.0.1}:${CONTROL_PLANE_PORT:-8080}:8080"
+    volumes:
+      - ./scripts/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks: [control]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+  node-agent:
+    environment:
+      CONTROL_PLANE_URL: http://proxy:8080

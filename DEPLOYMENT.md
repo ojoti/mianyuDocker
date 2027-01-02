@@ -1,4 +1,4 @@
-# mianyuDocker v1.4 部署
+# mianyuDocker 2.0 候选版部署
 
 在一台专用的 Linux Docker 主机或使用 Linux 容器的 Windows Docker Desktop 上部署。建议至少 2 个逻辑 CPU、4 GiB 内存，并为镜像、构建缓存和数据库留出磁盘空间。需要访问系统软件源、Docker 镜像仓库和 Go 模块源。不要在不受信任的目录下以管理员身份运行安装器。
 
@@ -11,6 +11,9 @@
 | 场景 | Windows PowerShell | Ubuntu / Debian |
 |---|---|---|
 | 一键安装 | 双击 `install.cmd` | `sudo bash install.sh` |
+| 仅检查本机条件 | `.\install.cmd -Check` | `sudo bash install.sh --check` |
+| 使用已发布镜像 | `.\install.cmd -ImageVersion v2.0.0-rc.2` | `sudo bash install.sh --image-version v2.0.0-rc.2` |
+| 已有离线包 | `.\install.cmd -Offline -SmokeTest` | `sudo bash install.sh --offline --smoke-test` |
 | 安装并创建临时环境验收 | `.\install.cmd -SmokeTest` | `sudo bash install.sh --smoke-test` |
 | 只生成配置，不安装软件、不启动服务 | `.\install.cmd -PrepareOnly` | `bash install.sh --prepare-only` |
 | 已有镜像，不重新构建 | `.\install.cmd -NoBuild` | `sudo bash install.sh --no-build` |
@@ -22,21 +25,41 @@
 
 已有 Docker 且不允许安装系统软件时，直接运行 `bash scripts/install.sh` 或 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1`，不加 `--install-docker` / `-InstallDocker`。要求本地 Docker 上下文，Linux 使用 `/var/run/docker.sock`。以下命令均需具备访问 Docker 和项目 `.env` 的权限。
 
+### 在线安装、离线包和演示
+
+源码在本地即可构建。以下在线安装命令仅适用于**对应 GitHub Release 和 GHCR 镜像均已公开的版本**。发布前使用源码安装。专用 Linux 主机需有 `curl`、`tar`、`sha256sum`，目标为全新的 `/opt/mianyuDocker` 目录：
+
+```bash
+v=v2.0.0-rc.2 && curl -q -fsSL --proto '=https' --proto-redir '=https' "https://github.com/ojoti/mianyuDocker/releases/download/$v/bootstrap.sh" -o bootstrap.sh && sudo bash bootstrap.sh "$v"
+```
+
+仅在可信、非共享工作目录运行。建议下载后独立核对并审阅脚本，再以管理员权限执行。引导器校验同一 Release 中的 SHA-256、版本号，再解压并调用 `--image-version` 和 `--smoke-test`。同源摘要能发现文件损坏，不能替代来源验证。`--image-version` 在 `.env` 中保存两个版本化镜像名。后续使用 `--no-build`，不要用本地源码覆盖同名镜像标签。
+
+从干净 Git 检出运行 `bash scripts/package.sh --source` 生成 **HEAD 已提交版本**的 ZIP、tar.gz、`.commit` 提交编号和 SHA-256 清单，包含项目 LICENSE 和前端组件许可，不包含本机 `.env`。存在未提交源码、缺失必需文件或版本不一致时会拒绝打包。`bash scripts/package.sh --offline` 从 GHCR 获取该版本；`--offline-local` 用 HEAD 源码构建两个应用镜像。两者还会拉取 PostgreSQL 16 和默认非 root Nginx，打包到 `dist/`，并占用对应 Docker 标签。请在专用构建机上执行。
+
+离线主机必须预装 Linux 容器模式的 Docker Engine 和 Compose，架构与离线包一致。先在包所在目录用 `sha256sum -c <完整离线包名>.sha256` 或 `Get-FileHash -Algorithm SHA256` 核对外层包，在新目录解压后运行表中离线命令。脚本验证内部归档、加载镜像并禁止 Compose 拉取。仅默认 `tpl_nginx` 随包提供，其他应用及私有镜像要单独导入；若模板配置了 `ALWAYS` 仍需要镜像仓库。离线模式不会尝试安装 Docker 或启用系统服务。
+
+只想体验界面时，在独立开发机上执行 `bash scripts/demo.sh start`（需 Docker、Compose、OpenSSL），打开 `http://127.0.0.1:18081/`；账号 `admin`，密码见 `tmp/mianyu-demo/.env` 的 `DEMO_PASSWORD`。该独立 Compose 项目使用临时 PostgreSQL 和模拟 Agent，不挂载 Docker socket，不运行用户负载或终端，不对外开放。`bash scripts/demo.sh stop` 结束并丢弃演示数据。不要在演示中输入真实凭据。
+
 ## 2. 自动步骤与验收
 
-1. 检查项目文件、Docker、Compose、Buildx 和 Linux 容器模式。
+1. 检查项目文件、Docker API、Compose、构建所需的 Buildx、Linux 容器模式、控制面 TCP 端口和项目文件系统可用空间（至少 512 MiB，镜像和数据实际需要更多）。`--check` / `-Check` 不生成配置、不安装依赖、不启动服务。检查不能防止之后出现端口竞争或 Docker 独立磁盘耗尽。
 2. 首次从 `.env.example` 生成 `.env`，用随机数填充数据库密码、JWT 密钥、Agent Token、控制台密码、客户端 ID 和密钥。之后只补空值或占位符，不打印密钥。不要提交或转发 `.env`，也不要将 `docker compose config` 的完整输出发给别人。
 3. 首次启动自动按 Docker CPU 和内存的约 80% 填写节点容量，并检测 socket GID。Windows 通过本项目 Agent 镜像的临时容器读取 Linux socket 元数据。成功后设置 `AGENT_AUTODETECT=false`。
 4. 校验 Compose 并构建两个镜像，启动 PostgreSQL 16、控制面和 Agent。控制面自动串行执行未应用的 SQL 迁移，无需手动导入。
-5. 等待三个服务健康，然后检查 `/readyz`、控制台页面与静态资源（如启用）、客户面板、OAuth 令牌、模板、配额、套餐、概览及操作历史。可选的 `smoke` 还会用 `tpl_nginx` 创建 500m / 512 MiB 的环境、等待容器健康并检查端口分配，最后请求删除。测试环境 TTL 为 600 秒，需保留可用的默认 Nginx 模板。
+5. 等待三个服务健康，然后运行 `check-ready`，验证 `/healthz`、`/readyz`、控制台页面与静态资源（如启用）及客户面板。默认安装不请求 OAuth 令牌，不消耗初始客户端的业务 API 额度。
+6. 可选的 `check` 还会申请 OAuth 令牌，读取模板、配额、概览、操作历史及套餐。`smoke` 在此基础上用本地 `tpl_nginx` 创建 500m / 512 MiB 的临时环境，验证 HTTP 健康检查、停机、启动、重启和回环端口，最后请求删除。安装器 `--smoke-test` / `-SmokeTest` 还会通过宿主机 `curl` 访问随机端口并从 Nginx 日志核实同一请求返回 200。测试 TTL 为 600 秒；需保留默认 Nginx 的端口、访问日志和 API 的日志、读写、操作权限。
 
 安装后复查，无需重新安装：
 
 ```bash
 docker compose --profile agent ps
+docker compose --profile agent exec -T control-plane /app/control-plane check-ready
 docker compose --profile agent exec -T control-plane /app/control-plane check
 docker compose --profile agent exec -T control-plane /app/control-plane smoke
 ```
+
+最后两条均使用容器内 `127.0.0.1` 和初始客户端，遵守 `API_CLIENT_CIDRS`、`API_CLIENT_RPM`。只允许业务网段或额度有限时，请使用普通安装命令，在允许的业务主机上按[对接文档](docs/api/environment-api.md)验收，不必为安装放宽策略。`check-ready` 成功不代表业务请求已获授权。
 
 默认入口：
 
@@ -58,13 +81,16 @@ docker compose --profile agent exec -T control-plane /app/control-plane smoke
 | `POSTGRES_USER` / `POSTGRES_DB` / `POSTGRES_PASSWORD` | 默认账户及数据库 `mianyu`；自动密码为十六进制。已有数据卷更换密码需先同步修改数据库账户，不能只改文件 |
 | `API_TENANT_ID` / `API_PROJECT_ID` | 默认 `tnt_demo` / `prj_demo`；仅修改变量不会创建新项目 |
 | `API_CLIENT_ID` / `API_CLIENT_SECRET` | 初始机器客户端，密钥仅保存在服务端，至少 24 字符 |
-| `API_CLIENT_CIDRS` / `API_CLIENT_RPM` | 初始客户端的来源网段和每分钟请求数，默认不限来源、600 次。多个 CIDR 用逗号分隔。安装检查通过容器内 `127.0.0.1` 调用，限制来源时需允许 `127.0.0.1/32` |
+| `API_CLIENT_CIDRS` / `API_CLIENT_RPM` | 初始客户端的来源网段和每分钟请求数，默认不限来源、600 次。多个 CIDR 用逗号分隔。普通安装和升级不需要放行回环地址，显式业务验收仍受策略约束 |
 | `CONSOLE_TOTP_SECRET` | 可选，不带填充的 Base32 密钥，解码后至少 20 字节。验证器使用 6 位、30 秒、SHA-1。启用前先在受信设备上登记并安全备份，保持时钟同步 |
 | `ALERT_SMTP_HOST` / `ALERT_SMTP_USER` / `ALERT_SMTP_PASSWORD` | 邮件服务器域名，固定直连 TLS 465；如需认证，用户名、密码一起设置 |
 | `ALERT_FROM` / `ALERT_TO` | 发件和收件邮箱，各一个，不填写显示名 |
 | `ALERT_WECOM_KEY` / `ALERT_DINGTALK_TOKEN` | 企业微信群机器人 key 或钉钉自定义机器人 access_token，填凭证而非整条 URL。仅支持文本消息；需关键词时可配置 `mianyuDocker`，未实现加签机器人 |
 | `MIANYU_REGISTRY_CONFIG` | 私有镜像仓库专用 `config.json` 的宿主机绝对路径，需允许 UID 65532 读取。留空挂载空配置；不要把真实凭证放入源码目录 |
-| `MIANYU_TERMINAL_ENABLED` | 默认 false；设为 true 可在运行中的受管容器内执行限时非 root 单次命令。仅管理员可用，不提供交互式 PTY |
+| `MIANYU_TERMINAL_ENABLED` | 默认 false；仅在可信节点开启，允许管理员在运行中的受管容器内使用非 root 命令或交互会话 |
+| `AGENT_WORKERS` | 节点任务并发数，1 到 32，默认 4 |
+| `AGENT_QUOTA_VOLUME_DRIVER` | 节点已安装且验证可执行容量配额的 Docker 卷插件，默认空。不能填写 `local`。带宽整形仅供具备相应权限的独立 Linux Agent，本 Compose 不授予宿主机网络管理权限 |
+| `MIANYU_BACKUP_LIMIT_GIB` | 单份归档上限，1 到 64 GiB，默认 1；节点本地空间和任务超时仍可能先达到限制 |
 | `MIANYU_S3_ENDPOINT` / `MIANYU_S3_REGION` / `MIANYU_S3_BUCKET` / `MIANYU_S3_ACCESS_KEY` / `MIANYU_S3_SECRET_KEY` | 节点端对象存储参数，详见[工具手册](docs/tools.md)。端点留空使用 AWS 默认值；自定义端点必须使用 HTTPS |
 | `JWT_SECRET` / `AGENT_TOKEN` | 内部独立凭证，分别至少 32 / 24 字符，不得下发给 API 使用者 |
 | `AGENT_ID` / `CONTROL_PLANE_URL` | 默认 `local-node-1` / `http://control-plane:8080`，有存量环境时不要变更节点 ID |
@@ -81,11 +107,24 @@ docker compose --profile agent exec -T control-plane /app/control-plane smoke
 
 配置告警凭证并重启控制面后，在“系统设置”开启对应渠道。新告警才会入队，不回发历史记录；支持节点离线、容器缺失、异常启停和健康检查失败。投递失败按 1 分钟、5 分钟、30 分钟、2 小时、12 小时重试，最多 6 次。在“告警中心”查询各渠道状态。通知中只有项目、节点、环境 ID 和告警信息，不包含容器日志或密钥。
 
-控制台为单管理员、单控制面模式，使用独立的 `HttpOnly`、`SameSite=Strict` 会话 Cookie，有效期一小时，退出登录或重启控制面后失效。单进程一分钟内登录失败 10 次会暂时限制登录。无密码时直接运行控制面默认不注册管理页面；安装器会补齐空密码，长期禁用应使用 `CONSOLE_ENABLED=false`。
+控制台使用独立的 `HttpOnly`、`SameSite=Strict` 会话 Cookie，有效期一小时，退出登录后失效。会话摘要和登录限流存放在共享数据库中，重启控制面不等于撤销会话。一分钟内登录失败 10 次会暂时限制登录。无密码时直接运行控制面默认不注册管理页面；安装器会补齐空密码，长期禁用应使用 `CONSOLE_ENABLED=false`。
 
 - 重置登录密码：仅清空 `.env` 中的 `CONSOLE_PASSWORD=` 值，再运行安装器生成新密码。不要删除整个 `.env`，否则已有数据库密码会不匹配。
 - 远程管理：仅在受信任的管理网络或 VPN 内通过 HTTPS 访问。以同一个站点根路径代理 `/`（精确匹配）、`/assets/`、`/console/` 和 `/openapi.yaml`，保留浏览器发送的 `Host`（包括非默认端口），透传 `Origin` 和 `X-Mianyu-Console`，不要缓存 `/console/` 或放开跨域。管理页面和业务 API 不需要共用对外暴露范围。
 - 控制台中的 `PROJECT` 地址为 Docker 宿主机回环地址。远程浏览器中打开 `127.0.0.1` 会访问浏览器所在电脑，不是服务器。请在宿主机测试或配置受控的应用代理。
+
+### 可选：应用 HTTPS 入口
+
+只在已经持有并控制 DNS 区域、读过并同意 ACME 服务条款、已设置安全组限制的主机启用。此配置会额外对外发布 TCP 443，管理面仍默认只绑定回环。将应用域名 DNS 指向入口主机，确保 TLS-ALPN 验证可直达，不能在前面另做 TLS 终止。`.env` 示例：
+
+```dotenv
+MIANYU_INGRESS_ZONE=apps.example.com
+MIANYU_INGRESS_CONTACT=ops@example.com
+MIANYU_INGRESS_BACKENDS=local-node-1=192.168.1.3,node2=10.0.8.2
+MIANYU_INGRESS_ACCEPT_TOS=false
+```
+
+确认上述条件后由管理员手动设置 `MIANYU_INGRESS_ACCEPT_TOS=true`。后端仅限白名单节点的受管 `PUBLIC` TCP 端点，另需 `ALLOW_PUBLIC_PORTS=true`，防火墙只应允许入口访问后端端口。执行 `docker compose -f docker-compose.yml -f scripts/ingress.compose.yml --profile agent up -d --build`；覆盖文件使用 `MIANYU_INGRESS_ADDR=:8443` 和持久卷 `MIANYU_INGRESS_CACHE=/var/lib/mianyu/certs`。妥善保护证书及 ACME 私钥，不要和双副本示例一起启用。后续维护继续使用同一组 Compose 文件。
 
 ## 4. 排查与升级
 
@@ -98,7 +137,7 @@ docker compose --profile agent logs --tail 100 postgres control-plane node-agent
 
 - Windows Docker 启动失败：检查 Docker Desktop 的首次启动界面、WSL 2、Linux 容器模式和当前上下文。Linux 检查 `stat -c '%g %A %n' /var/run/docker.sock`。需要重新检测时设置 `AGENT_AUTODETECT=true`，注意这也会重算 CPU、内存。
 - 从 v1.1 升级：保留原 `.env`、项目名、镜像和数据卷，另行备份配置、旧代码、数据库及业务卷。使用新版目录的 `bash scripts/ops.sh upgrade` 或 `.\scripts\ops.ps1 upgrade`，详见[运维手册](docs/ops.md)。配置缺项有 Compose 默认值；如需补齐 `.env`，应在创建升级快照前执行安装器的准备模式。恢复要求 `.env` 与快照摘要一致。不要手工修改已执行的 SQL 文件。
-- 控制面首次启动自动应用 `005` 到 `008`，保留旧环境和原 API 路径。新增九个模板默认停用。旧 API 客户端默认拥有新商业权限，建议切换为按用途签发的最小权限客户端。
+- 控制面首次启动自动应用迁移目录中尚未执行的 SQL，保留旧环境和原 API 路径。新增九个模板默认停用。建议为不同用途签发最小权限客户端。
 - 根路径为 404 时检查控制台开关、密码和镜像版本。登录返回 403 时检查反向代理是否保留原 `Host` 及 `PUBLIC_BASE_URL` 是否与外部协议相符。登录返回 429 时稍后再试。
 - `/healthz` 正常但 `/readyz` 为 503：检查 Agent 注册日志、节点 ID 和 socket 权限，以及默认项目和模板是否启用。
 - `IMAGE_PULL_FAILED`：检查宿主机到镜像仓库的网络。`CAPACITY_UNAVAILABLE` 检查节点心跳和可分配资源。默认不支持临时磁盘硬配额，不要传正数 `ephemeralDiskGiB`。

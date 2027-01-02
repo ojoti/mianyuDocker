@@ -8,9 +8,9 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/agent"
-	"github.com/mianyu-cloud/mianyu-docker/internal/config"
-	dockerruntime "github.com/mianyu-cloud/mianyu-docker/internal/runtime/docker"
+	"github.com/ojoti/mianyuDocker/internal/agent"
+	"github.com/ojoti/mianyuDocker/internal/config"
+	dockerruntime "github.com/ojoti/mianyuDocker/internal/runtime/docker"
 )
 
 func main() {
@@ -23,6 +23,10 @@ func main() {
 	runtimeClient, err := dockerruntime.New(cfg.DockerHost, cfg.AdvertiseAddress, cfg.DiskQuotaSupported)
 	if err != nil {
 		logger.Error("create Docker client", "error", err)
+		os.Exit(1)
+	}
+	if err := runtimeClient.ConfigureLimits(cfg.BandwidthSupported, cfg.QuotaVolumeDriver); err != nil {
+		logger.Error("invalid node resource policy", "error", err)
 		os.Exit(1)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

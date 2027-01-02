@@ -15,6 +15,8 @@ function overview(env) {
   const {spec,status} = env, r = spec.resources.limits;
   const stable=["RUNNING","STOPPED"].includes(status.phase);
   return `<div class="tools env-extra">${fleetButtons(env)}${toolButtons(env)}
+    ${stable&&!env.orderId?tool("ws-clone","copy","克隆或迁移",env.id):""}
+    ${stable&&spec.ports?.some(p=>p.exposure==="PUBLIC"&&p.protocol==="TCP")?tool("ws-route","network","域名绑定",env.id):""}
     ${stable?tool("ports","network","端口管理",env.id)+tool("reinstall","rotate-ccw","重装环境",env.id,"danger-text"):""}</div>
     <dl>${pair("环境 ID",copy(env.id))}${pair("状态",badge(status.phase))}
     ${status.reason ? pair("原因",esc(problem({code:status.reason,message:status.reason}))) : ""}
@@ -22,7 +24,8 @@ function overview(env) {
     ${pair("容器镜像",copy(spec.resolvedImage))}${pair("节点",esc(status.nodeId) || "未分配")}
     ${pair("CPU / 内存",`${cores(r.cpuMilli)} / ${memory(r.memoryMiB)}`)}
     ${pair("临时磁盘",r.ephemeralDiskGiB ? `${r.ephemeralDiskGiB} GiB` : "只读根文件系统")}
-    ${pair("持久卷",esc(spec.volumePath)||"无")}
+    ${pair("持久卷",(esc(spec.volumePath)||"无")+(spec.volumeGiB?` · ${spec.volumeGiB} GiB`:""))}
+    ${spec.uploadMbps||spec.downloadMbps?pair("上行 / 下行",`${spec.uploadMbps||"不限"} / ${spec.downloadMbps||"不限"} Mbps`):""}
     ${pair("进程上限",r.pids)}${pair("配置版本",`v${env.revision}`)}
     ${pair("创建时间",time(env.createdAt))}${pair("到期时间",time(status.expiresAt))}
     ${(status.endpoints || []).map(endpoint).join("")}

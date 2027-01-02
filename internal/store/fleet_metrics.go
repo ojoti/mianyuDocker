@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/mianyu-cloud/mianyu-docker/internal/identity"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/identity"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 type FleetMetric struct {
@@ -152,6 +152,9 @@ func (db *DB) recordFleet(ctx context.Context, node string, s model.FleetSample,
 		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, e.ID, s.CollectedAt, s.ContainerID, s.State,
 		s.CPUPercent, s.MemoryBytes, s.DiskBytes, s.RXBytes, s.TXBytes, rxRate, txRate)
 	if err != nil {
+		return err
+	}
+	if err = recordHourly(ctx, tx, s, rx, txBytes); err != nil {
 		return err
 	}
 	if rx != 0 || txBytes != 0 {

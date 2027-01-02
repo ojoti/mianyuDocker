@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: mianyuDocker 环境 API
-  version: 1.4.0
+  version: 2.0.0-rc.2
   description: 服务端通过表单换取令牌。环境变更与下单返回 202，请轮询 operationId 判断最终结果；续费和签发单点登录链接同步返回。
 servers:
   - url: http://127.0.0.1:8080
@@ -159,6 +159,66 @@ paths:
                           properties:
                             available: {type: boolean, const: true}
         default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{projectId}/customers:
+    parameters:
+      - {$ref: '#/components/parameters/Project'}
+    get:
+      operationId: listPartnerCustomers
+      summary: 代理商专用客户端查询本项目客户
+      security: [{oauth: ['commerce:write']}]
+      responses:
+        '200':
+          description: 代理商客户列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: {type: array, items: {$ref: '#/components/schemas/PartnerCustomer'}}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: createPartnerCustomer
+      summary: 代理商专用客户端创建客户
+      security: [{oauth: ['commerce:write']}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PartnerCustomer'}
+      responses:
+        '201': {$ref: '#/components/responses/PartnerCustomer'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{projectId}/customers/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/Project'}
+      - {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/CommerceID'}}
+    get:
+      operationId: getPartnerCustomer
+      summary: 代理商专用客户端读取客户
+      security: [{oauth: ['commerce:write']}]
+      responses:
+        '200': {$ref: '#/components/responses/PartnerCustomer'}
+        default: {$ref: '#/components/responses/Error'}
+    put:
+      operationId: updatePartnerCustomer
+      summary: 代理商专用客户端更新客户和额度
+      security: [{oauth: ['commerce:write']}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PartnerCustomer'}
+      responses:
+        '200': {$ref: '#/components/responses/PartnerCustomer'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: archivePartnerCustomer
+      summary: 代理商专用客户端归档已释放所有环境的客户
+      security: [{oauth: ['commerce:write']}]
+      responses:
+        '204': {description: 已归档}
+        default: {$ref: '#/components/responses/Error'}
   /api/v1/projects/{projectId}/orders:
     parameters:
       - {$ref: '#/components/parameters/Project'}
@@ -169,11 +229,14 @@ paths:
         - oauth: ['commerce:write']
       parameters:
         - {name: userId, in: query, schema: {$ref: '#/components/schemas/CommerceID'}}
+        - {name: state, in: query, schema: {type: string, enum: [ACTIVE, EXPIRING, FROZEN, TRAFFIC, DISABLED, EXPIRED, CLOSED]}}
+        - {name: q, in: query, schema: {type: string, maxLength: 128}, description: 按订单号、客户、环境名或套餐搜索}
+        - {name: sort, in: query, schema: {type: string, enum: [latest]}, description: 按创建时间倒序，默认订单号升序}
         - {$ref: '#/components/parameters/Limit'}
         - {$ref: '#/components/parameters/Cursor'}
       responses:
         '200':
-          description: 按订单号升序返回
+          description: 使用相同查询条件和 nextCursor 请求下一页
           content:
             application/json:
               schema:
@@ -268,6 +331,80 @@ paths:
                   orderId: {$ref: '#/components/schemas/CommerceID'}
                   expiresAt: {type: string, format: date-time}
         default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{projectId}/orders/batch-renew:
+    post:
+      operationId: batchRenewOrders
+      summary: 同一事务批量续费，每笔订单独立按幂等键去重
+      security: [{oauth: ['commerce:write']}]
+      parameters:
+        - {$ref: '#/components/parameters/Project'}
+        - {$ref: '#/components/parameters/ReceiptKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderIds, days]
+              additionalProperties: false
+              properties:
+                orderIds: {type: array, minItems: 1, maxItems: 100, uniqueItems: true, items: {$ref: '#/components/schemas/CommerceID'}}
+                days: {type: integer, minimum: 1, maximum: 3650}
+      responses:
+        '200':
+          description: 每笔订单本次续费后的到期时间
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [expiries]
+                properties:
+                  expiries: {type: object, additionalProperties: {type: string, format: date-time}}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{projectId}/orders/{orderId}/adjust:
+    post:
+      operationId: adjustOrder
+      summary: 冻结或解冻、增加流量包、重置月用量或变更套餐
+      security: [{oauth: ['commerce:write']}]
+      parameters:
+        - {$ref: '#/components/parameters/Project'}
+        - {$ref: '#/components/parameters/Order'}
+        - {$ref: '#/components/parameters/ReceiptKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [action]
+                  properties:
+                    action: {type: string, enum: [freeze, unfreeze, reset-traffic]}
+                - type: object
+                  additionalProperties: false
+                  required: [action, gib]
+                  properties:
+                    action: {type: string, const: add-traffic}
+                    gib: {type: integer, minimum: 1, maximum: 1000000000}
+                - type: object
+                  additionalProperties: false
+                  required: [action, productId]
+                  properties:
+                    action: {type: string, const: change-plan}
+                    productId: {$ref: '#/components/schemas/CommerceID'}
+      responses:
+        '200':
+          description: 已调整策略，实际启停由调度器异步执行
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdjustmentReceipt'}
+        '202':
+          description: 已提交改配，按 operationId 查询结果，成功后新套餐生效
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AdjustmentReceipt'}
+        default: {$ref: '#/components/responses/Error'}
   /api/v1/projects/{projectId}/sso:
     post:
       operationId: issuePortalLink
@@ -310,9 +447,11 @@ paths:
         - {$ref: '#/components/parameters/Cursor'}
         - {name: phase, in: query, schema: {$ref: '#/components/schemas/Phase'}}
         - {name: clientReferenceId, in: query, schema: {type: string}}
+        - {name: q, in: query, schema: {type: string, maxLength: 128}, description: 名称、环境 ID、业务编号或模板 ID 的不区分大小写子串，最多 128 字节}
+        - {name: sort, in: query, schema: {type: string, enum: [latest, oldest, expiry], default: latest}}
       responses:
         '200':
-          description: 按创建时间倒序
+          description: 默认按创建时间倒序，也可选择创建时间升序或到期时间升序。同一时间按环境 ID 排序，下一页请保留筛选条件和排序。
           content:
             application/json:
               schema:
@@ -396,6 +535,36 @@ paths:
       responses:
         '202': {$ref: '#/components/responses/Accepted'}
         default: {$ref: '#/components/responses/Error'}
+  /api/v1/environments/{environmentId}/actions/clone:
+    post:
+      operationId: cloneEnvironment
+      summary: 将普通环境的配置克隆到同一项目
+      description: 使用源环境当前 ETag。只复制仍可用的模板版本和配置，新卷为空，不复制数据、回调、业务编号或域名。携数据恢复与冷迁移仅管理员控制台可用。
+      security:
+        - oauth: ['environment:read', 'environment:write']
+      parameters:
+        - {$ref: '#/components/parameters/Environment'}
+        - {$ref: '#/components/parameters/Key'}
+        - {$ref: '#/components/parameters/Revision'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              additionalProperties: false
+              properties:
+                name: {$ref: '#/components/schemas/Name'}
+                nodeId: {type: string, maxLength: 128}
+                ttlSeconds: {type: integer, minimum: 600, maximum: 2592000, description: 省略则使用原配置的完整 TTL}
+            example: {name: dev-copy, ttlSeconds: 3600}
+      responses:
+        '202': {$ref: '#/components/responses/Accepted'}
+        '409': {$ref: '#/components/responses/Error'}
+        '412': {$ref: '#/components/responses/Error'}
+        '428': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
   /api/v1/environments/{environmentId}/actions/start:
     post:
       operationId: startEnvironment
@@ -439,6 +608,36 @@ paths:
         - {$ref: '#/components/parameters/Key'}
       responses:
         '202': {$ref: '#/components/responses/Accepted'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/environments/{environmentId}/usage:
+    get:
+      operationId: hourlyEnvironmentUsage
+      summary: 逐小时资源用量，按 UTC 倒序；无采样的小时省略
+      parameters:
+        - {$ref: '#/components/parameters/Environment'}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 744, default: 24}}
+      responses:
+        '200':
+          description: CPU、内存、磁盘为采样均值，网络为字节增量合计
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [hour, samples, cpuPercent, memoryBytes, diskBytes, rxBytes, txBytes]
+                      properties:
+                        hour: {type: string, format: date-time}
+                        samples: {type: integer}
+                        cpuPercent: {type: number}
+                        memoryBytes: {type: integer, format: int64}
+                        diskBytes: {type: [integer, 'null'], format: int64}
+                        rxBytes: {type: integer, format: int64}
+                        txBytes: {type: integer, format: int64}
         default: {$ref: '#/components/responses/Error'}
   /api/v1/environments/{environmentId}/metrics:
     get:
@@ -599,12 +798,13 @@ components:
             'environment:write': 创建、更新、改端口、重装和删除
             'environment:operate': 启停和重启
             'environment:logs': 读取日志
-            'commerce:write': 下单、查询订单、续费和签发客户登录链接
+            'commerce:write': 下单、查询、调整、续费和签发客户登录链接；代理商专用客户端可管理子客户
   parameters:
     Project: {name: projectId, in: path, required: true, schema: {type: string}, example: prj_demo}
     Environment: {name: environmentId, in: path, required: true, schema: {type: string}}
     Operation: {name: operationId, in: path, required: true, schema: {type: string}}
     Order: {name: orderId, in: path, required: true, schema: {$ref: '#/components/schemas/CommerceID'}}
+    ReceiptKey: {name: Idempotency-Key, in: header, required: true, description: 订单维度永久去重, schema: {type: string, minLength: 1, maxLength: 128}}
     Revision: {name: If-Match, in: header, required: true, schema: {type: string}, example: '"revision-1"'}
     Key:
       name: Idempotency-Key
@@ -615,6 +815,11 @@ components:
     Limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
     Cursor: {name: cursor, in: query, schema: {type: string}, description: 透传上页的 nextCursor，空串表示结束}
   responses:
+    PartnerCustomer:
+      description: 代理商项目客户
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/PartnerCustomer'}
     Health:
       description: 服务可用
       content:
@@ -658,6 +863,29 @@ components:
     CommerceID:
       type: string
       pattern: '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$'
+    PartnerCustomer:
+      type: object
+      required: [userId, name]
+      additionalProperties: false
+      properties:
+        userId: {$ref: '#/components/schemas/CommerceID'}
+        name: {type: string, minLength: 1, maxLength: 200}
+        enabled: {type: boolean, default: true}
+        quota:
+          type: object
+          additionalProperties: false
+          properties:
+            cpuMilli: {type: integer, minimum: 0}
+            memoryMiB: {type: integer, minimum: 0}
+            ephemeralDiskGiB: {type: integer, minimum: 0}
+            environments: {type: integer, minimum: 0}
+    AdjustmentReceipt:
+      type: object
+      required: [orderId, action]
+      properties:
+        orderId: {$ref: '#/components/schemas/CommerceID'}
+        action: {type: string, enum: [freeze, unfreeze, reset-traffic, add-traffic, change-plan]}
+        operationId: {type: string}
     Placement:
       type: object
       properties:
@@ -676,6 +904,9 @@ components:
         memoryMiB: {$ref: '#/components/schemas/Memory'}
         diskGiB: {$ref: '#/components/schemas/Disk'}
         bandwidthMbps: {type: integer, minimum: 0, maximum: 1000000, description: 合同带宽，仅记录、不执行限速}
+        uploadMbps: {type: integer, minimum: 0, maximum: 1000000, description: 上行带宽硬限制，0 关闭}
+        downloadMbps: {type: integer, minimum: 0, maximum: 1000000, description: 下行带宽硬限制，0 关闭}
+        volumeGiB: {type: integer, minimum: 0, maximum: 200, description: 持久卷限额，计入项目和客户磁盘配额}
         trafficGiB: {type: integer, minimum: 0, maximum: 1000000000, description: 每月收发合计，0 为不限}
         portCount: {$ref: '#/components/schemas/PortCount'}
         durationDays: {type: integer, minimum: 1, maximum: 3650}
@@ -707,12 +938,18 @@ components:
       properties:
         orderId: {$ref: '#/components/schemas/CommerceID'}
         userId: {$ref: '#/components/schemas/CommerceID'}
-        product: {$ref: '#/components/schemas/Product', description: 开通时的套餐快照}
+        product: {$ref: '#/components/schemas/Product', description: 当前已生效的套餐快照}
+        pendingProduct: {$ref: '#/components/schemas/Product', description: 变更待生效的套餐快照}
+        frozen: {type: boolean}
+        extraGiB: {type: integer}
+        trafficLimitGiB: {type: integer, description: 含流量包的当前月总额，0 不限}
+        revision: {type: integer}
+        hasVolume: {type: boolean}
         environmentId: {type: string}
         name: {type: string}
         nodeId: {type: string}
         phase: {$ref: '#/components/schemas/Phase'}
-        suspension: {type: string, enum: ['', EXPIRED, DISABLED, TRAFFIC, CLOSED], description: 空字符串表示未被商业策略暂停}
+        suspension: {type: string, enum: ['', EXPIRED, DISABLED, FROZEN, TRAFFIC, CLOSED], description: 空字符串表示未被商业策略暂停}
         createdAt: {type: string, format: date-time}
         expiresAt: {type: string, format: date-time}
         purgeAt: {type: string, format: date-time}
@@ -933,6 +1170,9 @@ components:
         name: {$ref: '#/components/schemas/Name'}
         templateId: {type: string, minLength: 1, maxLength: 128}
         templateVersion: {type: integer, minimum: 1}
+        uploadMbps: {type: integer, minimum: 0, maximum: 1000000, description: 上行速率上限，0 不设置}
+        downloadMbps: {type: integer, minimum: 0, maximum: 1000000, description: 下行速率上限，0 不设置}
+        volumeGiB: {type: integer, minimum: 0, maximum: 200, description: 持久卷上限，非零需要受支持的卷插件及模板挂载点}
         portCount: {$ref: '#/components/schemas/PortCount'}
         clientReferenceId: {type: string, maxLength: 255}
         description: {type: string, maxLength: 2048}
@@ -1000,6 +1240,9 @@ components:
             name: {type: string}
             nodeId: {type: string, description: 显式指定的节点，实际调度结果见 status.nodeId}
             region: {type: string}
+            uploadMbps: {type: integer}
+            downloadMbps: {type: integer}
+            volumeGiB: {type: integer}
             portCount: {$ref: '#/components/schemas/PortCount'}
             clientReferenceId: {type: string}
             description: {type: string}

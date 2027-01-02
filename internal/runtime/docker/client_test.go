@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 func TestBuildCreateRequestAppliesLimitsAndLabels(t *testing.T) {
@@ -76,7 +76,7 @@ func TestDeleteRefusesOtherResources(t *testing.T) {
 					json.NewEncoder(w).Encode(Version{APIVersion: "1.43"})
 					return
 				}
-				if r.URL.Path == "/v1.43/containers/mianyu-env-123/json" {
+				if r.URL.Path == "/v1.43/containers/mianyu-env-123/json" || r.URL.Path == "/v1.43/containers/mianyu-env-123-previous/json" {
 					if kind == "network" {
 						http.NotFound(w, r)
 						return

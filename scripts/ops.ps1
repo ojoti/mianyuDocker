@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position=0)]
-    [ValidateSet("diagnose", "backup", "upgrade", "restore", "rollback")]
+    [ValidateSet("diagnose", "backup", "upgrade", "restore", "rollback", "check-update", "upgrade-image")]
     [string]$Action,
     [Parameter(Position=1)]
     [string]$Snapshot = "",
@@ -15,6 +15,8 @@ $switchDB = $Action -in @("restore", "rollback")
 if ($switchDB) {
     if ($Snapshot -cnotmatch '^\d{8}T\d{6}Z-[a-f0-9]{8}$') { throw "A snapshot ID is required." }
     if (-not $ConfirmRestore) { throw "Database switch requires -ConfirmRestore." }
+} elseif ($Action -eq "upgrade-image") {
+    if ($Snapshot -cnotmatch '^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$') { throw "Expected a stable vX.Y.Z tag." }
 } elseif ($Snapshot) {
     throw "Snapshot IDs apply only to restore or rollback."
 }
@@ -23,6 +25,8 @@ if ($DryRun) {
         "diagnose" { Write-Host "DRY RUN: validate Compose and inspect service and database health." }
         "backup" { Write-Host "DRY RUN: take an online database snapshot." }
         "upgrade" { Write-Host "DRY RUN: pin images, stop services, back up, build local source and restart." }
+        "check-update" { Write-Host "DRY RUN: query GitHub for the latest stable release." }
+        "upgrade-image" { Write-Host "DRY RUN: verify and pull stable $Snapshot, pin current images, stop, back up and restart." }
         default { Write-Host "DRY RUN: validate $Snapshot, stage restore, back up current state, switch database, start services ($Action)." }
     }
     return
@@ -95,6 +99,17 @@ try {
         throw "Missing project .env or docker-compose.yml."
     }
     Invoke-Compose config --quiet
+    if ($Action -eq "check-update") {
+        Invoke-Compose exec -T control-plane /app/control-plane check-update
+        return
+    }
+    if ($Action -eq "upgrade-image") {
+        $check = Invoke-Compose exec -T control-plane /app/control-plane check-update
+        if ($check -cnotcontains "Update: $Snapshot") { throw "Not the latest newer stable version." }
+        $env:CONTROL_PLANE_IMAGE = "ghcr.io/ojoti/mianyudocker/control-plane:$Snapshot"
+        $env:NODE_AGENT_IMAGE = "ghcr.io/ojoti/mianyudocker/node-agent:$Snapshot"
+        Invoke-Compose pull control-plane node-agent
+    }
     $pg = Invoke-Compose ps --quiet postgres
     if (@($pg).Count -ne 1 -or $pg -cnotmatch '^[a-f0-9]{12,64}$') { throw "Exactly one running PostgreSQL container is required." }
     $dbUser = Invoke-Db printenv POSTGRES_USER
@@ -158,7 +173,12 @@ try {
     Save-Snapshot
     if ($Action -eq "upgrade") {
         Invoke-Compose build control-plane node-agent
-    } else {
+    } elseif ($switchDB) {
+        # Check blockers before giving up safe automatic recovery of the old containers.
+        $preflight = "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname IN ('$dbName','$staging') AND backend_type = 'client backend')
+            AND NOT EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database IN ('$dbName','$staging'))"
+        $clear = Invoke-Db psql -X -v ON_ERROR_STOP=1 -U $dbUser -d postgres -Atc $preflight
+        if ($clear -cne 't') { throw "Database switch blocked by an open connection or prepared transaction. No database was renamed." }
         $sql = "BEGIN; ALTER DATABASE $dbName RENAME TO $previous; ALTER DATABASE $staging RENAME TO $dbName; COMMIT;"
         $restartPrevious = $false
         Invoke-Db psql -X -v ON_ERROR_STOP=1 -U $dbUser -d postgres -c $sql
@@ -169,6 +189,9 @@ try {
     }
     $restartPrevious = $false
     Invoke-Compose up -d --no-deps --no-build --pull never --force-recreate --wait --wait-timeout 150 control-plane node-agent
+    if ($Action -in @("upgrade", "upgrade-image")) {
+        Invoke-Compose exec -T control-plane /app/control-plane check-ready
+    }
     Write-Host "$Action completed; recovery snapshot: $stamp"
 } finally {
     try {

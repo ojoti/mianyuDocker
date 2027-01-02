@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
-	"github.com/mianyu-cloud/mianyu-docker/internal/store"
+	"github.com/ojoti/mianyuDocker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/store"
 )
 
 func (s *Server) failure(w http.ResponseWriter, r *http.Request, err error) {
@@ -113,7 +113,7 @@ func pagination(r *http.Request) (int, string, error) {
 		limit = n
 	}
 	cursor := q.Get("cursor")
-	if cursor != "" {
+	if cursor != "" && !strings.HasSuffix(r.URL.Path, "/environments") {
 		if _, err := time.Parse(time.RFC3339Nano, cursor); err != nil {
 			return 0, "", store.ErrInvalid
 		}
@@ -132,7 +132,7 @@ func (s *Server) handleListEnvironments(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	q := r.URL.Query()
-	items, next, err := s.store.ListEnvironments(r.Context(), c.TenantID, c.ProjectID, q.Get("phase"), q.Get("clientReferenceId"), limit, cursor)
+	items, next, err := s.store.ListEnvironments(r.Context(), c.TenantID, c.ProjectID, q.Get("phase"), q.Get("clientReferenceId"), strings.TrimSpace(q.Get("q")), q.Get("sort"), limit, cursor)
 	if err != nil {
 		s.failure(w, r, err)
 		return
@@ -177,7 +177,7 @@ func (s *Server) write(action string) http.HandlerFunc {
 			writeError(w, r, 400, CodeValidationError, "Idempotency-Key required (1-128 characters)", false)
 			return
 		}
-		if (action == "UPDATE_ENVIRONMENT" || action == "PORTS_ENVIRONMENT" || action == "REINSTALL_ENVIRONMENT") && cmd.ETag == "" {
+		if (action == "UPDATE_ENVIRONMENT" || action == "PORTS_ENVIRONMENT" || action == "REINSTALL_ENVIRONMENT" || action == "CLONE_ENVIRONMENT") && cmd.ETag == "" {
 			writeError(w, r, 428, CodeSpecVersionConflict, "If-Match required", false)
 			return
 		}
@@ -197,13 +197,21 @@ func (s *Server) write(action string) http.HandlerFunc {
 		decoded := json.NewDecoder(bytes.NewReader(body))
 		decoded.DisallowUnknownFields()
 		switch action {
+		case "CLONE_ENVIRONMENT":
+			cmd.Copy = &store.CopyInput{}
+			err = decoded.Decode(cmd.Copy)
+			if !claims.HasScope("environment:read") || (cmd.Copy.BackupID != "" || cmd.Copy.Migrate) && r.Context().Value(ctxAdmin) != true {
+				s.failure(w, r, store.ErrForbidden)
+				return
+			}
+			cmd.Action = "CREATE_ENVIRONMENT"
 		case "CREATE_ENVIRONMENT":
 			err = decoded.Decode(&cmd.Create)
 			if cmd.Create.Image != nil {
 				s.failure(w, r, store.ErrForbidden)
 				return
 			}
-			if cmd.Create.Callback != nil && (s.cfg.WebhookID == "" || cmd.Create.Callback.WebhookID != s.cfg.WebhookID) {
+			if cmd.Create.Callback != nil && (s.cfg.WebhookID == "" || cmd.Create.Callback.WebhookID != s.cfg.WebhookID || claims.TenantID != s.cfg.APITenantID || claims.ProjectID != s.cfg.APIProjectID) {
 				s.failure(w, r, store.ErrCapability)
 				return
 			}

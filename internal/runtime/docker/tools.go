@@ -17,13 +17,20 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 var envIDPattern = regexp.MustCompile(`^env_[A-Za-z0-9_-]{1,50}$`)
 var ErrTerminalDisabled = errors.New("terminal disabled")
 
 func localID(id string) bool { return envIDPattern.MatchString(id) }
+
+type terminalKey struct{}
+type exchangeFunc func([]byte) (model.TerminalFrame, error)
+
+func WithTerminal(ctx context.Context, exchange func([]byte) (model.TerminalFrame, error)) context.Context {
+	return context.WithValue(ctx, terminalKey{}, exchangeFunc(exchange))
+}
 
 func (c *Client) RunTool(ctx context.Context, t model.AgentTask) (*model.ToolResult, error) {
 	q := t.Tool
@@ -33,42 +40,24 @@ func (c *Client) RunTool(ctx context.Context, t model.AgentTask) (*model.ToolRes
 	if strings.HasPrefix(q.Kind, "IMAGE_") {
 		return c.imageTool(ctx, *q)
 	}
-	if !localID(t.EnvironmentID) {
+	if !localID(t.EnvironmentID) || !localID(q.ArchiveEnvironment()) {
 		return nil, errors.New("invalid environment id")
 	}
 	if q.Kind == "DROP_BACKUP" {
 		return c.dropBackup(ctx, *q)
 	}
+	if q.Kind == "VERIFY_BACKUP" {
+		return c.readBackup(ctx, c.backupFile(*q), *q, nil)
+	}
 	cur, err := c.managed(ctx, t.EnvironmentID)
 	if err != nil {
 		return nil, err
 	}
-	if cur.HostConfig.Privileged || cur.HostConfig.NetworkMode == "host" {
-		return nil, errors.New("unsafe container")
-	}
 	root := t.Spec.VolumePath
-	found := false
-	for _, m := range cur.Mounts {
-		if root != "" && strings.HasPrefix(m.Destination, root+"/") {
-			return nil, errors.New("unexpected nested mount")
-		}
-		switch m.Type {
-		case "bind":
-			return nil, errors.New("unexpected host mount")
-		case "volume":
-			if m.Name == dataVolumeName(t.EnvironmentID) && m.Destination == root {
-				found = true
-			}
-		}
+	if err := c.checkWorkspace(ctx, cur, t.EnvironmentID, root); err != nil {
+		return nil, err
 	}
-	if root != "" {
-		if !found || !volumePathValid(root) {
-			return nil, errors.New("invalid volume mount")
-		}
-		if err := c.checkDataVolume(ctx, t.EnvironmentID); err != nil {
-			return nil, err
-		}
-	} else {
+	if root == "" {
 		root = "/tmp"
 	}
 	user, err := runAs(t.Spec)
@@ -76,18 +65,29 @@ func (c *Client) RunTool(ctx context.Context, t model.AgentTask) (*model.ToolRes
 		return nil, err
 	}
 	if q.Kind == "BACKUP" || q.Kind == "RESTORE" {
-		if !found || (q.Kind == "RESTORE" && cur.State.Running) {
+		if t.Spec.VolumePath == "" || (q.Kind == "RESTORE" && cur.State.Running) {
 			return nil, errors.New("restore requires stopped persistent environment")
 		}
-		return c.backup(ctx, cur.ID, root, user, *q)
+		result, err := c.backup(ctx, cur.ID, root, user, *q)
+		if err == nil && q.Kind == "BACKUP" && !cur.State.Running && cur.State.Status == "exited" && !cur.State.StartedAt.IsZero() {
+			// A start followed by another stop during the archive changes StartedAt.
+			// Keep a successful archive usable for recovery even if reinspection fails.
+			after, inspectErr := c.managed(ctx, t.EnvironmentID)
+			result.Cold = inspectErr == nil && cur.ID == after.ID && !after.State.Running &&
+				after.State.Status == "exited" && cur.State.StartedAt.Equal(after.State.StartedAt)
+		}
+		return result, err
 	}
 	if !cur.State.Running {
 		return nil, errors.New("container not running")
 	}
 	exec := containerExec{c, cur.ID, user, root}
-	if q.Kind == "TERMINAL" {
+	if q.Kind == "TERMINAL" || q.Kind == "PTY" {
 		if os.Getenv("MIANYU_TERMINAL_ENABLED") != "true" {
 			return nil, ErrTerminalDisabled
+		}
+		if q.Kind == "PTY" {
+			return exec.terminal(ctx)
 		}
 		output, code, err := exec.run(ctx, nil, 256<<10, []string{"timeout", "-s", "KILL", "15", "/bin/sh", "-c", q.Command})
 		if err != nil {
@@ -230,6 +230,9 @@ case "$op" in
 esac`
 
 func (e containerExec) files(ctx context.Context, q model.ToolRequest) (*model.ToolResult, error) {
+	if q.Kind == "ZIP" {
+		return e.zipDirectory(ctx, q.Path)
+	}
 	if q.Kind == "UNZIP" {
 		entries, err := unpack(q.Data, q.Path)
 		if err != nil {

@@ -1,20 +1,22 @@
 import { $, envPath, icon, pages, problem, projectPath, request, state, toast, verb } from "./core.js";
-import { environmentRows, render } from "./views.js";
+import { render } from "./views.js";
 import { configure, confirmAction } from "./forms.js";
 import { showEnvironment, showLoading, showOperation } from "./details.js";
 import { showFleetPage, fleetAction } from "./fleet.js";
 import { showToolsPage, toolAction } from "./tools.js";
 import { showCommercePage, commerceAction } from "./commerce.js";
 import { showAdminPage, adminAction } from "./admin.js";
+import { workspaceAction,showWorkspace,applyBrand } from "./workspace.js";
 
 const extraPages = {
+  backups:showWorkspace,copies:showWorkspace,routes:showWorkspace,deliveries:showWorkspace,market:showWorkspace,
   nodes:showFleetPage,images:showToolsPage,products:showCommercePage,customers:showCommercePage,orders:showCommercePage,
   templates:showAdminPage,settings:showAdminPage,clients:showAdminPage,audit:showAdminPage,alerts:showAdminPage
 };
 
 const dialog = $("#dialog"), shell = $("#shell"), login = $("#login"), credentials = $("#credentials");
 const pending = new Set();
-let generation = 0, timer;
+let generation = 0, timer, searchTimer;
 
 function account(open) {
   $("#logout").hidden = !open;
@@ -31,8 +33,10 @@ function reveal(show) {
 
 function signOut(message="") {
   state.session++;
+  window.dispatchEvent(new Event("signed-out"));
   generation++;
   clearTimeout(timer);
+  clearTimeout(searchTimer);
   pending.clear();
   account(false);
   dialog.close();
@@ -41,9 +45,10 @@ function signOut(message="") {
   shell.classList.remove("drawer");
   $("#content").replaceChildren();
   $("#toast").hidden=true;
-  Object.assign(state,{overview:null,templates:[],envs:[],ops:[],query:"",phase:"",page:1,cursors:[""],next:"",opStatus:""});
+  Object.assign(state,{overview:null,templates:[],envs:[],ops:[],query:"",phase:"",project:"",sort:"latest",envCursors:[""],envNext:"",selected:new Set(),page:1,cursors:[""],next:"",opStatus:""});
   login.hidden=false;
   credentials.reset();
+  applyBrand({});
   reveal(false);
   $(".form-error",credentials).textContent=message;
   $("#service").textContent="";
@@ -54,15 +59,10 @@ function currentView() {
   return Object.hasOwn(pages,hash) ? hash : "environments";
 }
 
-async function allEnvironments(project) {
-  const items = [];
-  let cursor = "";
-  do {
-    const result = await request(`${project}/environments?limit=200&cursor=${encodeURIComponent(cursor)}`);
-    items.push(...result.items);
-    cursor = result.nextCursor;
-  } while (cursor);
-  return items;
+function resetEnvs() {
+  state.envCursors=[""];
+  state.envNext="";
+  state.selected.clear();
 }
 
 async function refresh(manual=false, poll=false) {
@@ -80,15 +80,31 @@ async function refresh(manual=false, poll=false) {
     const overview = await request("/overview");
     if (version !== generation) return;
     const project = projectPath(overview.projectId);
+    if(!state.overview || state.overview.projectId!==overview.projectId) {
+      const brand=await request("/admin/brand");
+      if(version!==generation)return;
+      applyBrand(brand);
+    }
     const view = currentView();
     const params = new URLSearchParams({limit:10,status:state.opStatus,cursor:state.cursors.at(-1)});
-    const [templates,envs,history,tracked] = await Promise.all([
-      request(`${project}/environment-templates`), allEnvironments(project),
+    const filter=new URLSearchParams({limit:10,cursor:state.envCursors.at(-1),q:state.query.trim(),phase:state.phase,sort:state.sort});
+    const [templates,page,history,tracked] = await Promise.all([
+      request(`${project}/environment-templates`), view==="environments"?request(`${project}/environments?${filter}`):null,
       view==="operations" ? request(`${project}/operations?${params}`) : null,
       Promise.all([...pending].map(id=>request(`/operations/${encodeURIComponent(id)}`)))
     ]);
     if (version !== generation) return;
-    Object.assign(state,{overview,envs,templates:templates.items,view});
+    if(page && !page.items.length && state.envCursors.length>1) {
+      state.envCursors.pop();
+      return refresh();
+    }
+    const envs=page?.items || [];
+    if(history) {
+      const ids=[...new Set(history.items.filter(op=>op.status==="FAILED" && op.error?.retryable).map(op=>op.resourceId))];
+      envs.push(...await Promise.all(ids.map(id=>request(envPath(id)))));
+      if(version!==generation)return;
+    }
+    Object.assign(state,{overview,envs,envNext:page?.nextCursor||"",templates:templates.items,view});
     if (history) Object.assign(state,{ops:history.items,next:history.nextCursor});
     login.hidden=true;
     shell.hidden=false;
@@ -135,6 +151,7 @@ async function action(name,value) {
   if (name.startsWith("fleet-")) return fleetAction(name,value);
   if (name.startsWith("biz-")) return commerceAction(name,value);
   if (name.startsWith("admin-")) return adminAction(name,value);
+  if (name.startsWith("ws-")) return workspaceAction(name,value);
   switch (name) {
     case "reveal": return reveal(credentials.elements.password.type==="password");
     case "logout":
@@ -146,9 +163,9 @@ async function action(name,value) {
     case "close": if (!dialog.dataset.busy) dialog.close();return;
     case "copy": return copyText(value);
     case "copy-logs": return copyText($("pre",dialog).textContent);
-    case "clear": Object.assign(state,{phase:"",query:"",page:1});return render();
-    case "env-next": state.page++;break;
-    case "env-prev": state.page--;break;
+    case "clear": Object.assign(state,{phase:"",query:""});resetEnvs();return refresh();
+    case "env-next": if(state.envNext)state.envCursors.push(state.envNext);state.selected.clear();return refresh();
+    case "env-prev": if(state.envCursors.length>1)state.envCursors.pop();state.selected.clear();return refresh();
     case "op-next":
       if (!state.next || state.cursors.at(-1)===state.next) return;
       state.cursors.push(state.next);
@@ -169,7 +186,6 @@ async function action(name,value) {
     }
     default: return;
   }
-  $("#rows").innerHTML = environmentRows();
 }
 
 credentials.onsubmit = async event=>{
@@ -199,10 +215,17 @@ document.addEventListener("keydown",event=>{
   if (event.key==="Escape") {account(false);shell.classList.remove("drawer")}
 });
 $("#content").addEventListener("input",({target})=>{
-  if (target.id==="query" || target.id==="phase") {
+  if (target.closest(".env-select") && target.type==="checkbox") {
+    if(target.checked)state.selected.add(target.value);else state.selected.delete(target.value);
+    $("#selection-count").textContent=state.selected.size||"";
+  }
+  if (["query","phase","sort"].includes(target.id)) {
     state[target.id]=target.value;
-    state.page=1;
-    $("#rows").innerHTML=environmentRows();
+    resetEnvs();
+    generation++;
+    clearTimeout(timer);
+    clearTimeout(searchTimer);
+    searchTimer=setTimeout(()=>refresh(),target.id==="query"?220:0);
   }
   if (target.id==="op-status") {
     state.opStatus=target.value;
@@ -212,6 +235,7 @@ $("#content").addEventListener("input",({target})=>{
 });
 window.addEventListener("hashchange",()=>{
   if (shell.hidden) return;
+  state.selected.clear();
   if (!dialog.dataset.busy) dialog.close();
   shell.classList.remove("drawer");
   refresh(true);
@@ -219,7 +243,7 @@ window.addEventListener("hashchange",()=>{
 window.addEventListener("accepted",({detail})=>{
   pending.add(detail.operationId);
   state.cursors=[""];
-  state.page=1;
+  resetEnvs();
   if (detail.resolvedTemplateVersion) {
     state.query=state.phase="";
     location.hash="environments";
@@ -231,6 +255,25 @@ window.addEventListener("expired",()=>{
   if (!shell.hidden) signOut("登录已过期，请重新登录");
 });
 window.addEventListener("admin-change",()=>refresh(true));
+window.addEventListener("switch-project",({detail})=>{
+  if(state.project===detail)return;
+  generation++;
+  clearTimeout(timer);
+  state.session++;
+  pending.clear();
+  clearTimeout(searchTimer);
+  resetEnvs();
+  Object.assign(state,{project:detail,overview:null,templates:[],envs:[],ops:[],query:"",phase:"",sort:"latest",cursors:[""],next:"",opStatus:""});
+  $("#content").replaceChildren();
+  $("#project").textContent=detail;
+  $("#brand-name").textContent="mianyuDocker";
+  $("#node-link").replaceChildren();
+  $("#add").disabled=true;
+  $("#toast").hidden=$("#notice").hidden=true;
+  shell.classList.remove("drawer");
+  applyBrand({});
+  if(location.hash==="#environments")refresh(true);else location.hash="environments";
+});
 document.addEventListener("visibilitychange",()=>{
   if (document.hidden) clearTimeout(timer);
   else if (!shell.hidden && state.view==="orders") refresh(false,true);

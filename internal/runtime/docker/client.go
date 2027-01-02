@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 var ErrDiskQuotaUnsupported = errors.New("ephemeral disk quota is not supported by this node")
@@ -37,6 +37,10 @@ type Client struct {
 	apiMinor         atomic.Int32
 	advertiseAddress string
 	diskQuota        bool
+	quotaDriver      string
+	tcPath           string
+	archiveDir       string
+	transfer         func(context.Context, model.ToolRequest, string, string, io.Writer) error
 }
 
 type Version struct {
@@ -46,6 +50,7 @@ type Version struct {
 
 type containerInspect struct {
 	ID         string                                     `json:"Id"`
+	Name       string                                     `json:"Name"`
 	Mounts     []struct{ Type, Name, Destination string } `json:"Mounts"`
 	HostConfig struct {
 		Privileged  bool   `json:"Privileged"`
@@ -58,10 +63,11 @@ type containerInspect struct {
 		Labels map[string]string `json:"Labels"`
 	} `json:"Config"`
 	State struct {
-		Running  bool   `json:"Running"`
-		Status   string `json:"Status"`
-		ExitCode int    `json:"ExitCode"`
-		Health   *struct {
+		Running   bool      `json:"Running"`
+		Status    string    `json:"Status"`
+		StartedAt time.Time `json:"StartedAt"`
+		ExitCode  int       `json:"ExitCode"`
+		Health    *struct {
 			Status string `json:"Status"`
 		} `json:"Health"`
 	} `json:"State"`
@@ -100,6 +106,8 @@ func New(host, advertiseAddress string, diskQuota bool) (*Client, error) {
 		baseURL:          baseURL,
 		advertiseAddress: advertiseAddress,
 		diskQuota:        diskQuota,
+		archiveDir:       backupDirectory,
+		transfer:         transferS3,
 	}, nil
 }
 
@@ -126,6 +134,9 @@ func (c *Client) Version(ctx context.Context) (Version, error) {
 		return Version{}, fmt.Errorf("Docker API 1.43 or newer required; daemon reports %q", version.APIVersion)
 	}
 	c.apiMinor.Store(int32(min(minor, 44)))
+	if err := c.checkDriver(ctx); err != nil {
+		return Version{}, err
+	}
 	return version, nil
 }
 
@@ -173,19 +184,99 @@ func (c *Client) PullImage(ctx context.Context, image, policy string) error {
 }
 
 func (c *Client) CreateAndStart(ctx context.Context, environmentID string, revision int64, spec model.EnvironmentSpec) ([]model.Endpoint, error) {
-	if spec.Resources.Limits.EphemeralDiskGiB > 0 && !c.diskQuota {
-		return nil, ErrDiskQuotaUnsupported
-	}
-	name := resourceName(environmentID)
-	if current, err := c.inspect(ctx, name); err == nil {
-		if !owns(current.Config.Labels, environmentID) || current.Config.Labels["com.mianyu.environment.revision"] != strconv.FormatInt(revision, 10) {
-			return nil, errors.New("container name or revision conflict")
-		}
-		return c.Start(ctx, environmentID, spec)
-	} else if !isNotFound(err) {
+	return c.createContainer(ctx, environmentID, revision, spec, nil)
+}
+
+func (c *Client) RestoreAndStart(ctx context.Context, t model.AgentTask) ([]model.Endpoint, error) {
+	if err := validateInitialRestore(t); err != nil {
 		return nil, err
 	}
+	return c.createContainer(ctx, t.EnvironmentID, t.Revision, t.Spec, t.InitialRestore)
+}
 
+func validateInitialRestore(t model.AgentTask) error {
+	q := t.InitialRestore
+	if q == nil || q.Kind != "RESTORE" || q.EnvironmentID != t.EnvironmentID || q.NodeID != t.NodeID || q.Validate() != nil ||
+		!localID(q.SourceEnvironmentID) || !localID(q.EnvironmentID) || q.SourceEnvironmentID == q.EnvironmentID || !volumePathValid(t.Spec.VolumePath) {
+		return errors.New("invalid initial restore")
+	}
+	return nil
+}
+
+// ResumeCreate reconciles a lost response before contacting the image registry.
+// A missing container is not proof that its persistent volume is empty.
+func (c *Client) ResumeCreate(ctx context.Context, t model.AgentTask) ([]model.Endpoint, bool, error) {
+	if t.InitialRestore != nil {
+		if err := validateInitialRestore(t); err != nil {
+			return nil, false, err
+		}
+	}
+	if err := c.checkCapabilities(t.Spec); err != nil {
+		return nil, false, err
+	}
+	return c.resumeContainer(ctx, t.EnvironmentID, t.Revision, t.Spec, t.InitialRestore)
+}
+
+// CreateResourcesAbsent is only used before any provisioning request has been
+// issued. Never infer absence from a canceled or ambiguous Docker write.
+func (c *Client) CreateResourcesAbsent(ctx context.Context, t model.AgentTask) bool {
+	id := t.EnvironmentID
+	if _, err := c.managed(ctx, id); !isNotFound(err) {
+		return false
+	}
+	if _, err := c.previous(ctx, id); !isNotFound(err) {
+		return false
+	}
+	if _, err := c.network(ctx, resourceName(id), id); !isNotFound(err) {
+		return false
+	}
+	return t.Spec.VolumePath == "" || isNotFound(c.checkDataVolume(ctx, id))
+}
+
+func (c *Client) resumeContainer(ctx context.Context, id string, revision int64, spec model.EnvironmentSpec, restore *model.ToolRequest) ([]model.Endpoint, bool, error) {
+	current, err := c.managed(ctx, id)
+	if isNotFound(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if current.Config.Labels[revisionLabel] != strconv.FormatInt(revision, 10) {
+		return nil, true, errors.New("container revision conflict")
+	}
+	if err := c.checkWorkspace(ctx, current, id, spec.VolumePath, spec.VolumeGiB); err != nil {
+		return nil, true, err
+	}
+	if !current.State.Running {
+		switch {
+		case current.State.Status == "created" && current.State.StartedAt.IsZero():
+			if restore != nil {
+				if err := c.populate(ctx, current.ID, spec, *restore); err != nil {
+					return nil, true, err
+				}
+			}
+		case current.State.Status == "exited" && !current.State.StartedAt.IsZero():
+			// The application may have written data. Never reapply its archive.
+		default:
+			return nil, true, errors.New("cannot confirm previous container start")
+		}
+		if err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(current.ID)+"/start", nil, nil); err != nil {
+			return nil, true, err
+		}
+	}
+	endpoints, err := c.readyEndpoints(ctx, id, current.ID, spec)
+	return endpoints, true, err
+}
+
+func (c *Client) createContainer(ctx context.Context, environmentID string, revision int64, spec model.EnvironmentSpec, restore *model.ToolRequest) ([]model.Endpoint, error) {
+	if err := c.checkCapabilities(spec); err != nil {
+		return nil, err
+	}
+	if endpoints, found, err := c.resumeContainer(ctx, environmentID, revision, spec, restore); found || err != nil {
+		return endpoints, err
+	}
+
+	name := resourceName(environmentID)
 	if err := c.ensureNetwork(ctx, name, environmentID); err != nil {
 		return nil, err
 	}
@@ -194,8 +285,11 @@ func (c *Client) CreateAndStart(ctx context.Context, environmentID string, revis
 		return nil, err
 	}
 	if spec.VolumePath != "" {
-		if err := c.ensureDataVolume(ctx, environmentID); err != nil {
+		if err := c.prepareDataVolume(ctx, environmentID, spec.VolumeGiB, restore != nil); err != nil {
 			return nil, err
+		}
+		if spec.VolumeGiB > 0 {
+			request["HostConfig"].(map[string]any)["VolumeDriver"] = c.quotaDriver
 		}
 	}
 	if err := configureDatabase(request, spec, environmentID); err != nil {
@@ -210,17 +304,34 @@ func (c *Client) CreateAndStart(ctx context.Context, environmentID string, revis
 	if created.ID == "" {
 		return nil, errors.New("Docker did not return a container ID")
 	}
+	if restore != nil {
+		if err := c.populate(ctx, created.ID, spec, *restore); err != nil {
+			return nil, err
+		}
+	}
 	if err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(created.ID)+"/start", nil, nil); err != nil {
 		return nil, fmt.Errorf("start container: %w", err)
 	}
-	current, err := c.waitUntilReady(ctx, created.ID, probeTimeout(spec))
+	return c.readyEndpoints(ctx, environmentID, created.ID, spec)
+}
+
+func (c *Client) populate(ctx context.Context, id string, spec model.EnvironmentSpec, q model.ToolRequest) error {
+	user, err := runAs(spec)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := verifyLimits(current, spec); err != nil {
-		return nil, err
+	cur, err := c.inspect(ctx, id)
+	if err != nil {
+		return err
 	}
-	return c.endpoints(spec, current), nil
+	if cur.ID != id || !owns(cur.Config.Labels, q.EnvironmentID) || cur.State.Running || cur.State.Status != "created" || !cur.State.StartedAt.IsZero() {
+		return errors.New("initial restore requires an unstarted managed container")
+	}
+	if err := c.checkWorkspace(ctx, cur, q.EnvironmentID, spec.VolumePath, spec.VolumeGiB); err != nil {
+		return err
+	}
+	_, err = c.backup(ctx, id, spec.VolumePath, user, q)
+	return err
 }
 
 func verifyLimits(current containerInspect, spec model.EnvironmentSpec) error {
@@ -264,6 +375,9 @@ func (c *Client) Update(ctx context.Context, environmentID string, spec model.En
 }
 
 func (c *Client) Start(ctx context.Context, environmentID string, spec model.EnvironmentSpec) ([]model.Endpoint, error) {
+	if err := c.checkCapabilities(spec); err != nil {
+		return nil, err
+	}
 	current, err := c.managed(ctx, environmentID)
 	if err != nil {
 		return nil, err
@@ -274,14 +388,7 @@ func (c *Client) Start(ctx context.Context, environmentID string, spec model.Env
 			return nil, err
 		}
 	}
-	current, err = c.waitUntilReady(ctx, name, probeTimeout(spec))
-	if err != nil {
-		return nil, err
-	}
-	if err := verifyLimits(current, spec); err != nil {
-		return nil, err
-	}
-	return c.endpoints(spec, current), nil
+	return c.readyEndpoints(ctx, environmentID, name, spec)
 }
 
 func (c *Client) Stop(ctx context.Context, environmentID string, graceSeconds int) error {
@@ -298,6 +405,9 @@ func (c *Client) Stop(ctx context.Context, environmentID string, graceSeconds in
 }
 
 func (c *Client) Restart(ctx context.Context, environmentID string, graceSeconds int, spec model.EnvironmentSpec) ([]model.Endpoint, error) {
+	if err := c.checkCapabilities(spec); err != nil {
+		return nil, err
+	}
 	managed, err := c.managed(ctx, environmentID)
 	if err != nil {
 		return nil, err
@@ -307,11 +417,7 @@ func (c *Client) Restart(ctx context.Context, environmentID string, graceSeconds
 	if err := c.doJSON(ctx, http.MethodPost, path, nil, nil); err != nil {
 		return nil, err
 	}
-	current, err := c.waitUntilReady(ctx, name, probeTimeout(spec))
-	if err != nil {
-		return nil, err
-	}
-	return c.endpoints(spec, current), nil
+	return c.readyEndpoints(ctx, environmentID, name, spec)
 }
 
 func (c *Client) Delete(ctx context.Context, environmentID string) error {
@@ -321,6 +427,15 @@ func (c *Client) Delete(ctx context.Context, environmentID string) error {
 	}
 	if err == nil {
 		if err := c.removeContainer(ctx, current.ID); err != nil && !isNotFound(err) {
+			return err
+		}
+	}
+	old, err := c.previous(ctx, environmentID)
+	if err != nil && !isNotFound(err) {
+		return err
+	}
+	if err == nil {
+		if err := c.removeContainer(ctx, old.ID); err != nil && !isNotFound(err) {
 			return err
 		}
 	}

@@ -20,12 +20,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/mianyu-cloud/mianyu-docker/internal/auth"
-	"github.com/mianyu-cloud/mianyu-docker/internal/config"
-	"github.com/mianyu-cloud/mianyu-docker/internal/identity"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
-	"github.com/mianyu-cloud/mianyu-docker/internal/scheduler"
-	"github.com/mianyu-cloud/mianyu-docker/internal/store"
+	"github.com/ojoti/mianyuDocker/internal/auth"
+	"github.com/ojoti/mianyuDocker/internal/config"
+	"github.com/ojoti/mianyuDocker/internal/identity"
+	"github.com/ojoti/mianyuDocker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/scheduler"
+	"github.com/ojoti/mianyuDocker/internal/store"
 )
 
 const projectPath = "/api/v1/projects/prj_demo"
@@ -40,6 +40,17 @@ func testConfig() config.ControlPlane {
 }
 
 func testDatabase(t *testing.T) *store.DB {
+	t.Helper()
+	db := emptyTestDatabase(t)
+	for range 2 {
+		if err := db.RunMigrations(t.Context(), "../../migrations"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return db
+}
+
+func emptyTestDatabase(t *testing.T) *store.DB {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
 	if dsn == "" {
@@ -73,11 +84,6 @@ func testDatabase(t *testing.T) *store.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(db.Close)
-	for range 2 {
-		if err := db.RunMigrations(ctx, "../../migrations"); err != nil {
-			t.Fatal(err)
-		}
-	}
 	return db
 }
 
@@ -335,6 +341,7 @@ func TestWebhookOutbox(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig()
 	cfg.WebhookID = "wh-demo"
+	cfg.ConsolePassword = identity.New("pw")
 	cfg.WebhookSecret = strings.Repeat("s", 32)
 	var attempts int
 	var first string
@@ -392,5 +399,26 @@ func TestWebhookOutbox(t *testing.T) {
 	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM webhook_deliveries WHERE started_at=created_at AND finished_at>=started_at
 		AND ((status='SUCCEEDED' AND response_status=204) OR (status='FAILED' AND response_status=503 AND next_attempt_at>finished_at))`).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("deliveries: %d %v", count, err)
+	}
+	login := browserRequest(h, "POST", "/console/login", fmt.Sprintf(`{"username":"admin","password":%q}`, cfg.ConsolePassword), nil, "")
+	if login.Code != 204 {
+		t.Fatal(login.Body)
+	}
+	cookie := login.Result().Cookies()[0]
+	path := "/console/api/v1/admin/deliveries/" + first + "/replay"
+	for _, status := range []int{202, 409} {
+		w := browserRequest(h, "POST", path, `{"attempts":2}`, cookie, "")
+		if w.Code != status {
+			t.Fatal(w.Code, w.Body)
+		}
+	}
+	if found, err := scheduler.Deliver(ctx, db, cfg, receiver.Client()); err != nil || !found {
+		t.Fatal(found, err)
+	}
+	if w := browserRequest(h, "POST", path, `{"attempts":2}`, cookie, ""); w.Code != 409 {
+		t.Fatal("stale replay accepted", w.Code)
+	}
+	if err := db.Pool.QueryRow(ctx, `SELECT count(DISTINCT attempt) FROM webhook_deliveries WHERE outbox_event_id=$1`, first).Scan(&count); err != nil || count != 3 {
+		t.Fatal(count, err)
 	}
 }

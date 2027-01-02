@@ -1,6 +1,6 @@
 # 环境 API 对接文档
 
-> 接口版本：v1（平台版本 1.4） · [OpenAPI 3.1](../../api/openapi.yaml)  
+> 接口版本：v1（平台版本 2.0.0-rc.2） · [OpenAPI 3.1](../../api/openapi.yaml) · [Go、PHP、Python SDK](../../sdk/README.md)
 > 默认 Base URL：`http://127.0.0.1:8080/api/v1`，远程接入请使用 HTTPS  
 > 数据格式：`application/json`
 
@@ -155,6 +155,7 @@ X-Request-ID: req_01K...
 | `GET` | `/projects/{projectId}/environment-templates` | 查询可用模板 |
 | `POST` | `/projects/{projectId}/environments` | 创建环境 |
 | `GET` | `/projects/{projectId}/environments` | 查询环境列表 |
+| `POST` | `/environments/{environmentId}/actions/clone` | 克隆普通环境的配置，需同时具备读、写权限 |
 | `GET` | `/environments/{environmentId}` | 查询环境详情 |
 | `PATCH` | `/environments/{environmentId}` | 修改允许变更的配置 |
 | `DELETE` | `/environments/{environmentId}` | 删除环境 |
@@ -298,6 +299,8 @@ Idempotency-Key: order-20260725-0001
 | `name` | 是 | 1-63 个小写字母、数字或连字符，首尾不能为连字符；未删除的环境名称不能重复 |
 | `templateId` | 是 | 必须属于当前项目可用模板 |
 | `nodeId` / `region` | 否 | 指定节点或区域，同时提供时必须同时满足。均省略则自动选择可用节点 |
+| `uploadMbps` / `downloadMbps` | 否 | 容器发出、接收速率的整数上限（0 至 1000000 Mbps），0 不限制。普通 Docker 节点默认不提供整形能力 |
+| `volumeGiB` | 否 | 0 至 200 GiB，非零要求模板有持久卷挂载点及节点有容量插件，会和临时磁盘一起预占磁盘额度 |
 | `portCount` | 否 | 0 至 10，0 沿用端口设置；正数只发布列表中前 N 个非 `NONE` 端口，其余设为 `NONE`。超过可发布数量返回 400 |
 | `templateVersion` | 否 | 不传时解析为提交瞬间的当前版本，并在响应中固化 |
 | `resources` | 是 | 必须通过单环境范围、项目配额和节点能力校验 |
@@ -596,13 +599,34 @@ If-Match: "revision-2"
 {}
 ```
 
+### 克隆配置
+
+读取源环境的 ETag，再向同一项目创建独立环境。需要 `environment:read` 与 `environment:write`，源环境须为普通、已稳定运行或已停止的环境，原模板版本仍须可用。订单环境应重新下单。
+
+```http
+POST /api/v1/environments/{environmentId}/actions/clone HTTP/1.1
+Authorization: Bearer <access_token>
+Content-Type: application/json
+Idempotency-Key: copy-dev-001
+If-Match: "revision-1"
+
+{"name":"dev-copy","ttlSeconds":3600}
+```
+
+可选 `nodeId`，省略时重新调度。省略 `ttlSeconds` 时按源配置的完整 TTL 从新创建时间开始计；不复制业务编号、回调或域名。**只复制配置，持久卷不复制数据**。`202` 中的 `environmentId` 是新环境，`operationId` 用于轮询。携数据克隆和冷迁移使用[管理员工具](../tools.md)，机器客户端不能传非空 `backupId` 或设置 `migrate: true`。
+
+`uploadMbps`、`downloadMbps`、`volumeGiB` 是创建请求顶层字段，不能用 PATCH 修改。缺少能力返回 `422`，容量不足返回 `503`。参见[运行时配置](../runtime-v2.md)。
+
 ## 10. 列表、事件与日志
 
 列表查询示例：
 
 ```http
 GET /api/v1/projects/{projectId}/environments?phase=RUNNING&clientReferenceId=order-20260725-0001&limit=50
+GET /api/v1/projects/{projectId}/environments?q=web&sort=expiry&limit=20
 ```
+
+`q` 是名称、环境 ID、业务编号或模板 ID 的不区分大小写子串，最多 128 字节。`sort` 可取 `latest`（默认，最新创建）、`oldest`（最早创建）、`expiry`（最早到期）。同一时刻以环境 ID 打破并列。翻页时保持筛选和排序不变；切换条件后从首页重新查询。
 
 响应：
 

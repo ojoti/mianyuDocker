@@ -1,17 +1,16 @@
 import { $, badge, copy, cores, empty, esc, icon, memory, option, pages, pair, phaseNames, state, time, tool, verb } from "./core.js";
 
-const pageSize = 10;
 const resourceRows = [
   ["environments", "环境预占", "boxes", n => `${n} 个`],
   ["cpuMilli", "CPU 预占", "cpu", cores],
   ["memoryMiB", "内存预占", "memory-stick", memory],
-  ["ephemeralDiskGiB", "临时磁盘预占", "hard-drive", n => `${n} GiB`]
+  ["ephemeralDiskGiB", "磁盘预占", "hard-drive", n => `${n} GiB`]
 ];
 
 export function meters(capacity, reserved) {
   return `<div class="meters">${resourceRows.filter(([key]) => key in capacity).map(([key, title, glyph, format]) => {
     const used = reserved[key], total = capacity[key];
-    const unavailable = key==="ephemeralDiskGiB" && !state.overview.node.diskQuota;
+    const unavailable = key==="ephemeralDiskGiB" && !state.overview.nodes.some(n=>n.diskQuota || n.volumeQuota);
     const ratio = total ? Math.round(used / total * 100) : 0;
     return `<div class="meter ${key}">
       <div>${icon(glyph)}${title}<small>${total && !unavailable ? ratio + "%" : "未启用"}</small></div>
@@ -46,14 +45,11 @@ export function table(headers, rows) {
 
 export function environmentRows() {
   const q = state.query.trim().toLowerCase();
-  const visible = state.envs.filter(e => (!state.phase || e.status.phase === state.phase) &&
-    [e.name,e.id,e.clientReferenceId,e.spec.templateId].some(text => text?.toLowerCase().includes(q)));
-  state.page = Math.max(1,Math.min(state.page,Math.ceil(visible.length/pageSize)));
-  const start = (state.page-1)*pageSize;
-  const rows = visible.slice(start,start+pageSize).map(e => {
+  const rows = state.envs.map(e => {
     const limits = e.spec.resources.limits;
     return [
-      `<button class="link env-name" data-action="detail" data-value="${esc(e.id)}">${icon("box")}${esc(e.name)}</button>
+      `<div class="env-select"><input type="checkbox" aria-label="选择 ${esc(e.name)}" value="${esc(e.id)}" ${state.selected.has(e.id)?"checked":""}>
+        <button class="link env-name" data-action="detail" data-value="${esc(e.id)}">${icon("box")}${esc(e.name)}</button></div>
         <small>${esc(e.spec.templateId)} · v${e.spec.templateVersion}</small>`,
       badge(e.status.phase),
       `${cores(limits.cpuMilli)} / ${memory(limits.memoryMiB)}`,
@@ -64,15 +60,17 @@ export function environmentRows() {
   if (!rows.length) return (q || state.phase) ?
     empty("没有匹配的环境",`<button data-action="clear">清空筛选</button>`) : empty("当前项目暂无环境");
   return table(["环境名称","状态","CPU / 内存","到期时间","操作"], rows) +
-    pager(state.page,start+pageSize<visible.length,`共 ${visible.length} 个环境`,"env");
+    pager(state.envCursors.length,!!state.envNext,`本页 ${rows.length} 个环境`,"env");
 }
 
 function environments() {
   const phases = ["RUNNING","STOPPED","FAILED","PENDING","SCHEDULING","PULLING_IMAGE","PROVISIONING","STOPPING","UPDATING","EXPIRING","DELETING"];
   return meters(state.overview.quota,state.overview.reserved) +
-    `<section><div class="toolbar">
-      <label class="field search">${icon("search")}<input type="search" id="query" placeholder="搜索环境" title="名称、ID、模板或业务编号" aria-label="搜索环境" value="${esc(state.query)}"></label>
+    `<section><div class="toolbar env-bar">
+      <label class="field search">${icon("search")}<input type="search" id="query" maxlength="128" placeholder="搜索环境" title="名称、ID、模板或业务编号" aria-label="搜索环境" value="${esc(state.query)}"></label>
       <select id="phase" aria-label="环境状态"><option value="">全部状态</option>${phases.map(v=>option(v,phaseNames[v],v===state.phase)).join("")}</select>
+      <select id="sort" aria-label="排序">${[["latest","最新创建"],["oldest","最早创建"],["expiry","即将到期"]].map(([v,n])=>option(v,n,v===state.sort)).join("")}</select>
+      <div class="spacer"></div><button data-action="ws-bulk">${icon("boxes")}批量操作<span id="selection-count">${state.selected.size||""}</span></button>
     </div><div id="rows">${environmentRows()}</div></section>`;
 }
 

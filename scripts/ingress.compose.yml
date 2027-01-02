@@ -1,0 +1,17 @@
+# Explicit opt-in. Set the ingress zone, backend IP allowlist, ACME contact
+# and subscriber agreement in .env before publishing the TLS-ALPN listener.
+services:
+  control-plane:
+    environment:
+      MIANYU_INGRESS_ZONE: ${MIANYU_INGRESS_ZONE:?Set the trusted DNS zone}
+      MIANYU_INGRESS_CONTACT: ${MIANYU_INGRESS_CONTACT:?Set the ACME contact email}
+      MIANYU_INGRESS_BACKENDS: ${MIANYU_INGRESS_BACKENDS:?Set the node ID to IP allowlist}
+      MIANYU_INGRESS_ADDR: :8443
+      MIANYU_INGRESS_CACHE: /var/lib/mianyu/certs
+      MIANYU_INGRESS_ACCEPT_TOS: ${MIANYU_INGRESS_ACCEPT_TOS:-false}
+    volumes:
+      - tls-cache:/var/lib/mianyu/certs
+    ports:
+      - "443:8443"
+volumes:
+  tls-cache:

@@ -1,0 +1,38 @@
+name: Storage acceptance
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  migration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment: storage-acceptance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require reviewed main history
+        run: |
+          test "$GITHUB_REPOSITORY" = "ojoti/mianyuDocker"
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+          else
+            test "$GITHUB_EVENT_NAME" = push
+            [[ $GITHUB_REF =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Restore and verify data on a second Docker engine
+        env:
+          MIANYU_TEST_S3_BUCKET: ${{ secrets.MIANYU_TEST_S3_BUCKET }}
+          MIANYU_TEST_S3_REGION: ${{ secrets.MIANYU_TEST_S3_REGION }}
+          MIANYU_TEST_S3_ENDPOINT: ${{ secrets.MIANYU_TEST_S3_ENDPOINT }}
+          MIANYU_TEST_S3_ACCESS_KEY: ${{ secrets.MIANYU_TEST_S3_ACCESS_KEY }}
+          MIANYU_TEST_S3_SECRET_KEY: ${{ secrets.MIANYU_TEST_S3_SECRET_KEY }}
+        run: python3 scripts/multinode-test.py --disposable-linux-host --verify-s3

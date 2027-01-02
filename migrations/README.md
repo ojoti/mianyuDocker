@@ -10,6 +10,10 @@ The control plane applies the PostgreSQL 16 migrations in lexical order at start
 
 v1.4 adds `005_fleet.sql` (agent credentials, node policies, port leases, samples, traffic and alerts), `006_commerce.sql` (catalog, customers, orders, renewals and sessions), `007_admin.sql` (templates, client policies, settings and alert delivery) and `008_tools.sql` (encrypted tool queue, volume backup inventory and schedules). On upgrade, nine extra templates are disabled until an administrator reviews and enables them.
 
+v2 adds `010_commerce_services.sql` (partners, order changes and usage), `011_workspace.sql` (shared console sessions, branding, routes and PTY frames), `012_log_requests.sql` (cross-replica log mailbox), `013_transfers.sql` (copy tracking, cold backups and replay counters), `014_backup_policy.sql` (opt-in retention and verification), and `019_updates.sql` (host update queue). Numbers need not be contiguous. Pre-upgrade backups are never assumed to be cold; create a new stopped snapshot before moving data.
+
+RC2 adds `020_cold_backups.sql` (bind cold evidence to one uninterrupted stop; older archives remain restorable but ineligible for migration) and `021_portal_limits.sql` (one shared minute counter per tenant, project and customer). Drain active work and stop all old replicas and agents before upgrading.
+
 The development image uses a mutable tag. Nginx runs as UID/GID 101. The Agent itself runs as 65532:65532 with Docker socket access. Workloads drop all capabilities and use a read-only root with bounded tmpfs unless a writable-layer quota was requested. Pin reviewed image digests before production use.
 
 ## Transaction rules

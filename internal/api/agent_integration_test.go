@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/agent"
-	"github.com/mianyu-cloud/mianyu-docker/internal/auth"
-	"github.com/mianyu-cloud/mianyu-docker/internal/config"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
-	"github.com/mianyu-cloud/mianyu-docker/internal/runtime/docker"
-	"github.com/mianyu-cloud/mianyu-docker/internal/store"
+	"github.com/ojoti/mianyuDocker/internal/agent"
+	"github.com/ojoti/mianyuDocker/internal/auth"
+	"github.com/ojoti/mianyuDocker/internal/config"
+	"github.com/ojoti/mianyuDocker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/runtime/docker"
+	"github.com/ojoti/mianyuDocker/internal/store"
 )
 
 // The Docker HTTP boundary is the only simulated component in this test.
@@ -229,8 +229,16 @@ func TestAgentWithDockerAPI(t *testing.T) {
 	engine.mu.Lock()
 	engine.unhealthy = true
 	engine.mu.Unlock()
-	run("POST", projectPath+"/environments", "unhealthy", "", createPayload, "FAILED")
+	failedPath := run("POST", projectPath+"/environments", "unhealthy", "", createPayload, "FAILED")
 	var quota model.QuotaResponse
+	call("GET", projectPath+"/quota", "", "", "", &quota)
+	engine.mu.Lock()
+	if !engine.container || !engine.running || !engine.network || engine.removals != 1 || quota.Reserved.CPUMilli != 500 {
+		t.Errorf("started workload or reservation discarded after failed health check: removed=%d, quota=%+v", engine.removals, quota.Reserved)
+	}
+	engine.mu.Unlock()
+	run("DELETE", failedPath, "delete-unhealthy", "", "", "SUCCEEDED")
+	quota = model.QuotaResponse{}
 	call("GET", projectPath+"/quota", "", "", "", &quota)
 	engine.mu.Lock()
 	defer engine.mu.Unlock()

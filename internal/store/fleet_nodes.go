@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/mianyu-cloud/mianyu-docker/internal/identity"
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/identity"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 type FleetPolicy struct {
@@ -38,6 +38,8 @@ type FleetNode struct {
 	PhysicalCPU   int64              `json:"physicalCpuMilli"`
 	PhysicalRAM   int64              `json:"physicalMemoryMiB"`
 	DiskQuota     bool               `json:"diskQuota"`
+	VolumeQuota   bool               `json:"volumeQuota"`
+	Bandwidth     bool               `json:"bandwidth"`
 	PortUsed      int                `json:"portUsed"`
 	Environments  int                `json:"environments"`
 }
@@ -55,6 +57,7 @@ func (db *DB) FleetNodes(ctx context.Context, local string, offlineAfter time.Du
 				WHEN n.status IN ('READY','DRAINING') AND (n.last_heartbeat_at IS NULL OR n.last_heartbeat_at<=$2)
 					THEN 'UNREACHABLE' ELSE n.status END,
 			n.last_heartbeat_at,COALESCE(n.docker_version,''),COALESCE(n.capabilities @> '{"diskQuota":true}',false),
+			COALESCE(n.capabilities @> '{"volumeQuota":true}',false),COALESCE(n.capabilities @> '{"bandwidth":true}',false),
 			COALESCE(n.physical_cpu_milli,0),COALESCE(n.physical_memory_mib,0),
 			COALESCE(n.allocatable_cpu_milli,0),COALESCE(n.allocatable_memory_mib,0),COALESCE(n.allocatable_ephemeral_disk_gib,0),
 			COALESCE(n.reserved_cpu_milli,0),COALESCE(n.reserved_memory_mib,0),COALESCE(n.reserved_ephemeral_disk_gib,0),
@@ -70,7 +73,7 @@ func (db *DB) FleetNodes(ctx context.Context, local string, offlineAfter time.Du
 		var n FleetNode
 		if err := rows.Scan(&n.ID, &n.Local, &n.Name, &n.Enabled, &n.Region, &n.Group, &n.Line,
 			&n.CPUPercent, &n.MemoryPercent, &n.PortStart, &n.PortEnd, &n.Maintenance, &n.AutoRepair,
-			&n.Status, &n.LastHeartbeat, &n.DockerVersion, &n.DiskQuota, &n.PhysicalCPU, &n.PhysicalRAM,
+			&n.Status, &n.LastHeartbeat, &n.DockerVersion, &n.DiskQuota, &n.VolumeQuota, &n.Bandwidth, &n.PhysicalCPU, &n.PhysicalRAM,
 			&n.Allocatable.CPUMilli, &n.Allocatable.MemoryMiB, &n.Allocatable.EphemeralDiskGiB,
 			&n.Reserved.CPUMilli, &n.Reserved.MemoryMiB, &n.Reserved.EphemeralDiskGiB, &n.Environments, &n.PortUsed); err != nil {
 			return nil, err

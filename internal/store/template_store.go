@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/model"
+	"github.com/ojoti/mianyuDocker/internal/model"
 )
 
 const templateColumns = `id, project_id, name, COALESCE(description,''), version,

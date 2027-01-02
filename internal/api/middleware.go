@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mianyu-cloud/mianyu-docker/internal/auth"
-	"github.com/mianyu-cloud/mianyu-docker/internal/identity"
+	"github.com/ojoti/mianyuDocker/internal/auth"
+	"github.com/ojoti/mianyuDocker/internal/identity"
 )
 
 // contextKey is an unexported type to avoid key collisions.

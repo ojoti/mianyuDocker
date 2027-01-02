@@ -15,3 +15,5 @@ Dockerfile*
 docker-compose*.yml
 docker-compose*.yaml
 DEPLOYMENT.md
+offline-images.*
+.github
